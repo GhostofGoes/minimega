@@ -44,6 +44,7 @@ func (f *forward) close() {
 	for _, conn := range f.connections {
 		conn.Close()
 	}
+	f.connections = nil
 }
 
 func (f *forward) String() string {
