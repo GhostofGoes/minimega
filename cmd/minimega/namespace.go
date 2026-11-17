@@ -287,6 +287,14 @@ func (n *Namespace) Queue(arg string, vmType VMType, vmConfig VMConfig) ([]strin
 		return nil, errors.New("cannot launch multiple VMs with a pre-configured UUID")
 	}
 
+	if vmType == ANDROID && vmConfig.VNCListenPort != 0 {
+		return nil, errAndroidVNCPort
+	}
+
+	if len(names) > 1 && vmType == KVM && vmConfig.VNCListenPort != 0 {
+		return nil, errors.New("cannot launch multiple VMs with a pre-configured VNC port")
+	}
+
 	// Look for name and UUID conflicts across the namespace. With queueing,
 	// Schedule does this one time for all the queued VMs, because a `vm info`
 	// on each host for each queued VM is slow with many VMs. takenName and
