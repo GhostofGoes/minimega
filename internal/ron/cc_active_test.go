@@ -54,6 +54,7 @@ func newCCTestServer(vms ...VM) *Server {
 		commands:     map[int]*Command{},
 		clients:      map[string]*client{},
 		vms:          map[string]VM{},
+		uploads:      map[string]*uploadWindow{},
 		responses:    make(chan queuedClient, 1024),
 		clientExpiry: CLIENT_EXPIRED * time.Second,
 	}
