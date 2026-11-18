@@ -529,7 +529,7 @@ func TestFailureUntilRetry(t *testing.T) {
 
 	base := t.TempDir()
 	iom := newTestIOM(t, base)
-	iom.node, _ = meshage.NewNode("self", t.Name(), 0, net.IPv4(127, 0, 0, 1), port, "test")
+	iom.node = meshage.NewNode("self", t.Name(), 0, meshage.DEFAULT_MSA_TIMEOUT, net.IPv4(127, 0, 0, 1), port, "test")
 
 	if err := os.WriteFile(filepath.Join(base, "blocker"), nil, 0644); err != nil {
 		t.Fatal(err)
