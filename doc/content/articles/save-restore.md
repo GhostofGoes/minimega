@@ -92,6 +92,10 @@ vm launch kvm web1
 vm start web1
 ```
 
+The default machine type depends on the QEMU version. To restore a state file
+that a different QEMU version saved, set `vm config machine` to the machine
+type of the saved VM. Restores between QEMU versions are not tested.
+
 To use `cc` with the restored VM, also set `vm config uuid` to the UUID of the
 saved VM, which the `uuid` column of `vm info` shows. The miniccc agent in the
 saved memory keeps that UUID. The script that `ns save` writes sets it for you.

@@ -13,16 +13,18 @@ minimega runs in a container or not.
 ## The image
 
 `ghcr.io/sandia-minimega/minimega` is built from `docker/Dockerfile` on every
-push to `master` and on every release. The image has three stages:
+push to `master` and on every release. The image has four stages:
 
 1. A `golang:1.24` builder that runs `scripts/all.bash`.
 2. A `python:3.13-slim` stage that builds this documentation.
-3. The runtime image on Ubuntu 24.04 with the runtime packages.
+3. The `qemu-build` image, with QEMU 11.1.3 that `docker/qemu/Dockerfile` builds
+   from source.
+4. The runtime image on Ubuntu 24.04 with QEMU and the runtime packages.
 
-The runtime packages are `qemu-system-x86`, `qemu-utils`, `openvswitch-switch`,
-`dnsmasq`, `iproute2`, `isc-dhcp-client`, `ntfs-3g`, `openssh-client`,
-`iptables`, `ffmpeg`, `bash-completion`, `cpio`, `less`, `libpcap-dev`, and
-`libxkbfile1`.
+The runtime packages are `openvswitch-switch`, `dnsmasq`, `iproute2`,
+`isc-dhcp-client`, `ntfs-3g`, `openssh-client`, `iptables`, `ffmpeg`,
+`bash-completion`, `cpio`, `less`, `libpcap-dev`, `libxkbfile1`, and the
+libraries that QEMU needs.
 
 The image contains these paths:
 
@@ -33,6 +35,7 @@ The image contains these paths:
 | `/opt/minimega/web/` | the miniweb root |
 | `/opt/minimega/web/docs/` | this documentation, also linked as `/opt/minimega/docs` |
 | `/usr/local/bin/mm` | `minimega -e "$@"`, a shortcut to run one command |
+| `/usr/local/bin/` | QEMU: `kvm`, `qemu-system-x86_64`, `qemu-system-i386`, `qemu-system-arm`, `qemu-system-aarch64`, and tools such as `qemu-img` |
 | `/start-minimega.sh` | the container's entry point |
 | `/usr/share/bash-completion/completions/minimega` | bash completion for shells inside the container |
 | `/usr/share/doc/minimega/` | `LICENSE` and the third-party licenses in `LICENSES/` |
@@ -40,6 +43,12 @@ The image contains these paths:
 The image does not contain `misc/vmbetter_configs` or the tools that vmbetter
 needs, for example `debootstrap`. Build guest images on the host or in a
 container that you extend yourself.
+
+The machine types `pc` and `q35` are the versions of QEMU 11.1. To keep the
+virtual hardware of an older QEMU, or to restore a state file that an image with
+a different QEMU version saved, set an older type with `vm config machine`. See
+[`docker/README.md`](https://github.com/sandia-minimega/minimega/blob/master/docker/README.md#qemu-in-the-image)
+for the limits, and for the options that QEMU removed.
 
 The `latest` tag and the version tags (`3.4.0`, `3.4`, `3`) follow releases.
 The `master` tag follows the development branch. Each commit also has a tag
@@ -112,8 +121,8 @@ To build the image from a checkout of the repository in place of a pull, add
 MINIMEGA_IMAGE=minimega docker compose -f docker/docker-compose.yml up -d --build
 ```
 
-The build downloads the base images, apt and Python packages, and Go modules.
-On a closed network, it needs mirrors of them.
+The build downloads the base images, the `qemu-build` image, apt and Python
+packages, and Go modules. On a closed network, it needs mirrors of them.
 
 The Compose file of release 3.4.0 and earlier built an image with the name
 `minimega`. See
@@ -323,7 +332,9 @@ docker run --rm minimega minimega -version
 ```
 
 `--build-arg BASE_IMAGE=...`, `GO_IMAGE=...` and `PYTHON_IMAGE=...` override
-the three base images.
+the three base images. `QEMU_IMAGE=...` selects a different `qemu-build` image.
+`QEMU_SOURCE=distro` installs the Ubuntu QEMU packages in place of that image,
+with only the x86 emulators.
 
 ## See also
 

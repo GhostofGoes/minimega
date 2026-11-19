@@ -49,8 +49,9 @@ command line, attaches the network taps to Open vSwitch, and manages QEMU
 through its QMP socket.
 
 minimega requires QEMU 1.6 or newer (`check` verifies the installed version).
-The QEMU binary defaults to `kvm`. To use another binary, set `vm config qemu`,
-for example to `qemu-system-arm` for non-x86 firmware.
+minimega is tested with QEMU 8.2 through 11.1.3. The QEMU binary defaults to
+`kvm`. To use another binary, set `vm config qemu`, for example to
+`qemu-system-arm` for non-x86 firmware.
 
 ### Boot media and disks
 
