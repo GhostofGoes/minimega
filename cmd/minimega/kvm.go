@@ -746,6 +746,10 @@ func (vm *KvmVM) Save(filename string) error {
 			}
 			time.Sleep(time.Second * 1)
 		}
+
+		if err := fixSavedDiskBacking(name); err != nil {
+			return err
+		}
 	}
 
 	return err
