@@ -539,8 +539,15 @@ func TestBridgesReapTapsRetriesTrunksAndTunnels(t *testing.T) {
 }
 
 func TestDestroyForgetsMissingTrunk(t *testing.T) {
-	fail := true
-	failOVS(t, &fail, "ovs-vsctl: no port named eth1")
+	// ovs-vsctl fails for a port that does not exist, unless --if-exists is set
+	useFakeCommands(t)
+	ovsExec = func(args []string) (string, error) {
+		if args[0] != "--if-exists" {
+			return "ovs-vsctl: no port named eth1", errors.New("exit status 1")
+		}
+
+		return "", nil
+	}
 
 	b := newTestBridge(&fakeReaper{})
 	b.trunks["eth1"] = true

@@ -151,7 +151,9 @@ func ovsPortBridge(port string) (string, error) {
 
 // ovsDelPort removes a port from an openvswitch bridge.
 func ovsDelPort(bridge, tap string) error {
+	// --if-exists: a port that is already gone is not an error
 	args := []string{
+		"--if-exists",
 		"del-port",
 		bridge,
 		tap,

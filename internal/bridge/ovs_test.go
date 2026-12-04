@@ -229,7 +229,7 @@ func TestAddTapOnBridge(t *testing.T) {
 			cmds: []string{
 				"add-port test_bridge mega_tap1 tag=101",
 				"port-to-br mega_tap1",
-				"del-port test_bridge mega_tap1",
+				"--if-exists del-port test_bridge mega_tap1",
 				"add-port test_bridge mega_tap1 tag=101",
 			},
 		},
