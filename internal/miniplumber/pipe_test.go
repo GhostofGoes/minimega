@@ -451,13 +451,11 @@ func TestNewReaderOnBlockedPipe(t *testing.T) {
 	w <- "hello"
 	close(w)
 
-	// not getPipe: Name waits for the pipe lock
-	p.lock.Lock()
-	pp := p.pipes["foo"]
-	p.lock.Unlock()
-	eventually(t, "the write to hold the pipe lock", func() bool {
-		if pp.lock.TryLock() {
-			pp.lock.Unlock()
+	// the write waits for stalled without the pipe lock, and holds the send
+	// lock of stalled while it waits
+	eventually(t, "the write to wait for stalled", func() bool {
+		if stalled.sendLock.TryLock() {
+			stalled.sendLock.Unlock()
 			return false
 		}
 		return true
