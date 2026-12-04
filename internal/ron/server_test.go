@@ -42,6 +42,27 @@ func TestBindClientUUIDPreservesUnboundGuestIdentity(t *testing.T) {
 	}
 }
 
+func TestBindClientUUIDPreservesGuestIdentity(t *testing.T) {
+	bound := "a5ba6920-5bcf-4022-b8cf-015425f7b05c"
+
+	// qemu can mangle the UUID that the guest reports
+	for _, want := range []string{bound, "2069baa5-cf5b-2240-b8cf-015425f7b05c"} {
+		m := &Message{Client: &Client{UUID: want}}
+		if err := bindClientUUID(m, bound); err != nil {
+			t.Fatal(err)
+		}
+		if m.Client.UUID != want {
+			t.Fatalf("guest identity changed: %q", m.Client.UUID)
+		}
+	}
+
+	// a connection without a serial binding has no identity to compare
+	m := &Message{Client: &Client{UUID: bound}}
+	if err := bindClientUUID(m, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestBindClientUUIDRejectsOtherIdentity(t *testing.T) {
 	m := &Message{Client: &Client{UUID: "a5ba6920-5bcf-4022-b8cf-015425f7b05c"}}
 	if err := bindClientUUID(m, "3b440429-067f-5b75-a0c3-f436519f8ccb"); err == nil {
