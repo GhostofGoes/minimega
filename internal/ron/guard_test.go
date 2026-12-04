@@ -751,16 +751,31 @@ func TestTunnelPolicy(t *testing.T) {
 		t.Fatal("strict policy allowed a connect without a reverse tunnel")
 	}
 
-	a.allowReverse("127.0.0.1", 8080)
+	// the policy reads the reverse tunnels that the tunnel of the connection
+	// requested
+	tun := newTestTunnel(t)
+	a.policyTunnel.Store(tun)
+	if strict.AllowConnect("127.0.0.1", 8080) {
+		t.Fatal("strict policy allowed a connect without a reverse tunnel")
+	}
+
+	src := freePort(t)
+	if err := tun.Reverse(src, "127.0.0.1", 8080); err != nil {
+		t.Fatal(err)
+	}
 	if !strict.AllowConnect("127.0.0.1", 8080) {
 		t.Fatal("strict policy refused the destination of a reverse tunnel")
 	}
 	if strict.AllowConnect("127.0.0.1", 8081) || strict.AllowConnect("10.0.0.1", 8080) {
 		t.Fatal("strict policy allowed another destination")
 	}
-	a.disallowReverse("127.0.0.1", 8080)
-	if strict.AllowConnect("127.0.0.1", 8080) {
-		t.Fatal("strict policy kept a removed reverse tunnel")
+
+	// src is in use now, so the guest refuses this reverse tunnel
+	if err := tun.Reverse(src, "127.0.0.1", 8082); err == nil {
+		t.Fatal("second reverse tunnel on the same source port did not fail")
+	}
+	if strict.AllowConnect("127.0.0.1", 8082) {
+		t.Fatal("strict policy allowed the destination of a failed reverse tunnel")
 	}
 
 	legacy := s.tunnelPolicy(b)
