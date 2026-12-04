@@ -704,7 +704,7 @@ func (s *Server) DeleteCommands(prefix string) error {
 	}
 
 	if !matched {
-		return fmt.Errorf("no such prefix: `%v`", s)
+		return fmt.Errorf("no such prefix: `%v`", prefix)
 	}
 
 	return nil
@@ -769,7 +769,7 @@ func (s *Server) DeleteResponses(prefix string) error {
 	}
 
 	if !matched {
-		return fmt.Errorf("no such prefix: `%v`", s)
+		return fmt.Errorf("no such prefix: `%v`", prefix)
 	}
 
 	return nil

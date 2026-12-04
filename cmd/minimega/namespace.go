@@ -725,23 +725,35 @@ func (n *Namespace) endLaunch(qs []*QueuedVMs) {
 }
 
 // ccPost posts cmd for the cc command c, with the filter for c (see
-// ccCommandFilter), and writes the ID of the posted command to resp.
+// ccCommandFilter) and the prefix of the namespace, and writes the ID of the
+// posted command to resp.
 func (ns *Namespace) ccPost(c *minicli.Command, cmd *ron.Command, resp *minicli.Response) error {
+	return ns.ccPostPrefix(c, cmd, nil, resp)
+}
+
+// ccPostPrefix is ccPost for a command that can name its own prefix. A nil
+// prefix means the prefix of the namespace.
+func (ns *Namespace) ccPostPrefix(c *minicli.Command, cmd *ron.Command, prefix *string, resp *minicli.Response) error {
 	filter, err := ns.ccCommandFilter(c)
 	if err != nil {
 		return err
 	}
 
-	resp.Data = ns.NewCommand(cmd, filter)
+	if prefix == nil {
+		shared := ns.ccPrefix.get()
+		prefix = &shared
+	}
+
+	resp.Data = ns.NewCommand(cmd, filter, *prefix)
 
 	return nil
 }
 
-// NewCommand takes a command, adds the given filter and the current prefix,
-// and then sends the command to ron.
-func (ns *Namespace) NewCommand(c *ron.Command, filter *ron.Filter) int {
+// NewCommand takes a command, adds the given filter and prefix, and then
+// sends the command to ron.
+func (ns *Namespace) NewCommand(c *ron.Command, filter *ron.Filter, prefix string) int {
 	c.Filter = filter
-	c.Prefix = ns.ccPrefix.get()
+	c.Prefix = prefix
 
 	// The server logs c. It must not be read after the server has it: the
 	// server changes it as it sends it to clients.

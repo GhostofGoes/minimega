@@ -429,6 +429,27 @@ def test_has_cc_with_filter_asks_once():
     assert old.sent == ['help cc'], old.sent
 
 
+def test_has_cc_command_prefix_shares_the_help():
+    mm = Sender(help_text='Usage:\n\tcc with-filter <filter> exec <command>...\n\n\tcc exec prefix=ping ping')
+    with mm.namespace('exp') as ns:
+        assert ns.has_cc_command_prefix() is True
+    assert mm.has_cc_with_filter() is True
+    assert mm.cc_with_filter('uuid=abc').has_cc_command_prefix() is True
+    # one question answers both
+    assert mm.sent == ['help cc'], mm.sent
+
+    # a minimega with cc with-filter and without the prefix= option
+    mid = Sender(help_text='Usage:\n\tcc with-filter <filter> exec <command>...\n\tcc prefix [prefix]')
+    assert mid.has_cc_command_prefix() is False
+    assert mid.has_cc_with_filter() is True
+
+    # a minimega that gives no help is asked once, too
+    old = Sender()
+    assert old.has_cc_command_prefix() is False
+    assert old.has_cc_command_prefix() is False
+    assert old.sent == ['help cc'], old.sent
+
+
 def test_copies_share_response_state():
     mm = Sender()
     one = mm.cc_with_filter('uuid=abc')
@@ -467,6 +488,7 @@ if __name__ == '__main__':
     test_cc_with_filter_rejects_blank_filter()
     test_cc_with_filter_sends_only_cc_commands()
     test_has_cc_with_filter_asks_once()
+    test_has_cc_command_prefix_shares_the_help()
     test_copies_share_response_state()
     test_quote()
     test_namespace_context_manager_still_shallow_copies()

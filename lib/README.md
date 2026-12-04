@@ -90,6 +90,12 @@ with minimega.connect() as mm:
         mm.cc_exec_once("pkill iperf3")
 ```
 
+To group commands under a prefix, name it in the command:
+`mm.cc_exec("prefix=uptime uptime")`, then `mm.cc_responses("uptime")`.
+`cc_prefix(...)` sets one prefix that every connection of the namespace
+shares. The option needs a minimega that has it; check with
+`mm.has_cc_command_prefix()`.
+
 ## More information
 
 - Main documentation: https://sandia-minimega.github.io/minimega/

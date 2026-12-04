@@ -89,6 +89,32 @@ command.
 Responses to executed commands (not backgrounded) will include the command's
 exit code, which can be displayed with the 'exitcode' command.
 
+Commands can have a prefix, which is a name for a group of commands. "cc
+commands" shows the prefix of each command. "cc responses", "cc delete command"
+and "cc delete response" take a prefix in place of a command ID, and then apply
+to all commands with that prefix. "cc prefix <prefix>" sets the prefix for the
+commands that follow, and "clear cc prefix" removes it:
+
+	cc prefix ping
+	cc exec ping -c 1 10.0.0.1
+	clear cc prefix
+	cc responses ping
+
+The prefix from "cc prefix" is one setting for the namespace. All connections
+share it, so a prefix that one program sets is also given to the commands that
+another program sends. To give the prefix of a single command instead, specify
+prefix as a key=value pair before the command in exec, exec-once, background,
+or background-once. The prefix from "cc prefix" is then not used or changed.
+This is the safe way for a program to name its commands:
+
+	cc exec prefix=ping ping -c 1 10.0.0.1
+	cc with-filter name=server exec-once prefix=setup /root/setup.sh
+
+"prefix=" without a value sends the command without a prefix. A prefix cannot
+be a number or "all", because "cc responses" and "cc delete" read those as a
+command ID and as every command. On a cluster, each host gives its own IDs to
+commands, but a prefix names the same commands on every host.
+
 Filters may be set to limit which clients may execute a posted command.  For
 example, to filter on VMs that are running windows and have a specific IP.
 
@@ -815,6 +841,10 @@ func cliCCExitCode(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 // prefix
 func cliCCPrefix(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	if prefix, ok := c.StringArgs["prefix"]; ok {
+		if err := checkCCPrefix(prefix); err != nil {
+			return err
+		}
+
 		ns.ccPrefix.set(prefix)
 		return nil
 	}
@@ -902,27 +932,17 @@ func cliCCFileRecv(ns *Namespace, c *minicli.Command, resp *minicli.Response) er
 
 // background (just exec with background==true)
 func cliCCBackground(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
-	cmd, err := ccCommandPreProcess(c.ListArgs["command"])
-	if err != nil {
-		return err
-	}
-
-	cmd.Background = true
-
-	return ns.ccPost(c, cmd, resp)
+	return ns.ccPostExec(c, resp, func(cmd *ron.Command) {
+		cmd.Background = true
+	})
 }
 
 // background-once (just exec with background==true)
 func cliCCBackgroundOnce(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
-	cmd, err := ccCommandPreProcess(c.ListArgs["command"])
-	if err != nil {
-		return err
-	}
-
-	cmd.Once = true
-	cmd.Background = true
-
-	return ns.ccPost(c, cmd, resp)
+	return ns.ccPostExec(c, resp, func(cmd *ron.Command) {
+		cmd.Once = true
+		cmd.Background = true
+	})
 }
 
 func cliCCProcessKill(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -954,24 +974,14 @@ func cliCCProcessKillAll(ns *Namespace, c *minicli.Command, resp *minicli.Respon
 
 // exec
 func cliCCExec(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
-	cmd, err := ccCommandPreProcess(c.ListArgs["command"])
-	if err != nil {
-		return err
-	}
-
-	return ns.ccPost(c, cmd, resp)
+	return ns.ccPostExec(c, resp, nil)
 }
 
 // exec-once
 func cliCCExecOnce(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
-	cmd, err := ccCommandPreProcess(c.ListArgs["command"])
-	if err != nil {
-		return err
-	}
-
-	cmd.Once = true
-
-	return ns.ccPost(c, cmd, resp)
+	return ns.ccPostExec(c, resp, func(cmd *ron.Command) {
+		cmd.Once = true
+	})
 }
 
 // process
@@ -1028,18 +1038,28 @@ func cliCCProcess(ns *Namespace, c *minicli.Command, resp *minicli.Response) err
 }
 
 // ccCommandPreProcess pops the leading key/value options off of the command
-// list and returns a command with those options set.
-func ccCommandPreProcess(c []string) (*ron.Command, error) {
-	cmd := &ron.Command{}
+// list and returns a command with those options set. It also returns the
+// value of the prefix option, or nil for a command without that option.
+func ccCommandPreProcess(c []string) (*ron.Command, *string, error) {
+	var (
+		cmd    = &ron.Command{}
+		prefix *string
+	)
 
 	for i, v := range c {
 		key, val, ok := strings.Cut(v, "=")
 		if !ok {
 			cmd.Command = c[i:]
-			return cmd, nil
+			return cmd, prefix, nil
 		}
 
 		switch key {
+		case "prefix":
+			if err := checkCCPrefix(val); err != nil {
+				return nil, nil, err
+			}
+
+			prefix = &val
 		case "stdin":
 			cmd.Stdin = val
 		case "stdout":
@@ -1049,18 +1069,34 @@ func ccCommandPreProcess(c []string) (*ron.Command, error) {
 		case "session":
 			session := ron.Session(val)
 			if !slices.Contains(ron.ValidSessions, session) {
-				return nil, fmt.Errorf("invalid session: `%v`", val)
+				return nil, nil, fmt.Errorf("invalid session: `%v`", val)
 			}
 
 			cmd.Session = session
 		default:
 			// perhaps some goofy filename with an = in it
 			cmd.Command = c[i:]
-			return cmd, nil
+			return cmd, prefix, nil
 		}
 	}
 
-	return nil, errors.New("missing command")
+	return nil, nil, errors.New("missing command")
+}
+
+// ccPostExec posts the command that the "command" arguments of the cc command
+// c describe: leading key/value options and then the command to run. set, if
+// not nil, changes the command before it is posted.
+func (ns *Namespace) ccPostExec(c *minicli.Command, resp *minicli.Response, set func(*ron.Command)) error {
+	cmd, prefix, err := ccCommandPreProcess(c.ListArgs["command"])
+	if err != nil {
+		return err
+	}
+
+	if set != nil {
+		set(cmd)
+	}
+
+	return ns.ccPostPrefix(c, cmd, prefix, resp)
 }
 
 func cliCCLog(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {

@@ -143,7 +143,7 @@ class minimega:
     def _state(self):
         # The state of the connection. A copy of this client shares it, see
         # namespace and cc_with_filter.
-        return self.__dict__.setdefault('_shared_state', {'more': False, 'has_cc_with_filter': None})
+        return self.__dict__.setdefault('_shared_state', {'more': False, 'cc_help': None})
 
     @property
     def moreResponses(self):
@@ -410,6 +410,23 @@ class minimega:
 
         return mm
 
+    def _cc_help(self):
+        # The help for cc, which shows what the connected minimega can do.
+        # It is read once for the connection.
+        state = self._state
+
+        if state['cc_help'] is None:
+            mm = copy.copy(self)
+            mm._cc_filter = None
+            mm._namespace = None
+
+            resps = mm._run('help', 'cc')
+            mm._discard_pending_responses()
+
+            state['cc_help'] = '\n'.join(resp.get('Response') or '' for resp in resps)
+
+        return state['cc_help']
+
     def has_cc_with_filter(self):
         """
         Returns whether the connected minimega has "cc with-filter", and so
@@ -417,20 +434,25 @@ class minimega:
         is kept for the life of the connection, and the namespace wrappers
         and cc_with_filter clients of the connection share it.
         """
-        state = self._state
+        # the usage in the help lists the commands that minimega has
+        return 'cc with-filter' in self._cc_help()
 
-        if state['has_cc_with_filter'] is None:
-            mm = copy.copy(self)
-            mm._cc_filter = None
-            mm._namespace = None
+    def has_cc_command_prefix(self):
+        """
+        Returns whether the connected minimega takes a prefix= option in
+        cc_exec, cc_exec_once, cc_background and cc_background_once:
 
-            # the usage in the help lists the commands that minimega has
-            resps = mm._run('help', 'cc')
-            mm._discard_pending_responses()
+            mm.cc_exec('prefix=ping ping -c 1 10.0.0.1')
+            mm.cc_responses('ping')
 
-            state['has_cc_with_filter'] = any('cc with-filter' in (resp.get('Response') or '') for resp in resps)
-
-        return state['has_cc_with_filter']
+        The option gives the prefix of that one command. It does not use or
+        change the prefix from cc_prefix, which all connections share. An
+        older minimega does not have the option and runs "prefix=ping" as the
+        program. The answer is kept for the life of the connection, as for
+        has_cc_with_filter.
+        """
+        # the help shows the option in its examples
+        return 'prefix=' in self._cc_help()
 
     @contextlib.contextmanager
     def cc_filtered(self, *filters):

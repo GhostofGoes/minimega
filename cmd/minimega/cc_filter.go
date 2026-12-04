@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -243,6 +244,21 @@ func (p *ccPrefix) get() string {
 	defer p.mu.Unlock()
 
 	return p.prefix
+}
+
+// checkCCPrefix returns an error for a prefix that "cc responses" and "cc
+// delete" could not address: they read a number as a command ID, and "all"
+// as every command.
+func checkCCPrefix(prefix string) error {
+	if prefix == Wildcard {
+		return fmt.Errorf("invalid prefix `%v`: %v names every command", prefix, Wildcard)
+	}
+
+	if _, err := strconv.Atoi(prefix); err == nil {
+		return fmt.Errorf("invalid prefix `%v`: a number names a command ID", prefix)
+	}
+
+	return nil
 }
 
 // dropCCSession forgets the cc filters of session in all namespaces. It is
