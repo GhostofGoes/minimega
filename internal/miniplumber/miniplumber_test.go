@@ -558,20 +558,19 @@ func TestSendWithReplacedPipe(t *testing.T) {
 	plumber.Mode("foo", MODE_RR)
 	stale, _ := replacePipe(t, plumber, "foo")
 
-	if r, err := plumber.schedule("foo", stale); !errors.Is(err, errPipeReplaced) {
+	if r, err := plumber.schedule(stale, 0); !errors.Is(err, errPipeReplaced) {
 		t.Errorf("schedule with a replaced pipe returned %d, %v, want %v", r, err, errPipeReplaced)
 	}
 
-	node, _ := meshage.NewNode("replaced", "test", 0, meshage.DEFAULT_MSA_TIMEOUT, net.IPv4bcast, 0, "test")
+	node := meshage.NewNode("replaced", "test", 0, meshage.DEFAULT_MSA_TIMEOUT, net.IPv4bcast, 0, "test")
 	plumber = New(node)
 	stale, r := replacePipe(t, plumber, "foo")
 
-	m, _, err := plumber.forwardMessage("foo", stale, "a", SCHEDULE_ALL, true)
-	if !errors.Is(err, errPipeReplaced) || m != nil {
-		t.Errorf("forwardMessage with a replaced pipe returned %+v, %v, want %v", m, err, errPipeReplaced)
+	if err := plumber.forward(stale, "a", SCHEDULE_ALL, 0); !errors.Is(err, errPipeReplaced) {
+		t.Errorf("forward with a replaced pipe returned %v, want %v", err, errPipeReplaced)
 	}
 
-	plumber.send("foo", stale, "a")
+	plumber.sendValue("foo", stale, "a", 0)
 	select {
 	case v := <-r.C:
 		t.Fatalf("new pipe received %q from the replaced pipe", v)
@@ -607,7 +606,7 @@ func TestViaWriteWithReplacedPipe(t *testing.T) {
 	log.AddLogger("via-replaced", &logs, log.WARN, false)
 	defer log.DelLogger("via-replaced")
 
-	node, _ := meshage.NewNode("via-replaced", "test", 0, meshage.DEFAULT_MSA_TIMEOUT, net.IPv4bcast, 0, "test")
+	node := meshage.NewNode("via-replaced", "test", 0, meshage.DEFAULT_MSA_TIMEOUT, net.IPv4bcast, 0, "test")
 	plumber := New(node)
 	stale, _ := replacePipe(t, plumber, "foo")
 
@@ -615,7 +614,7 @@ func TestViaWriteWithReplacedPipe(t *testing.T) {
 	stale.viaHost = "stale-via"
 	stale.lock.Unlock()
 
-	plumber.send("foo", stale, "a")
+	plumber.sendValue("foo", stale, "a", 0)
 	if strings.Contains(logs.String(), "stale-via") {
 		t.Fatal("value for a deleted pipe was sent to its via host")
 	}
@@ -628,7 +627,7 @@ func TestViaWriteWithReplacedPipe(t *testing.T) {
 	cur.viaHost = "current-via"
 	cur.lock.Unlock()
 
-	plumber.send("foo", cur, "b")
+	plumber.sendValue("foo", cur, "b", 0)
 	if !strings.Contains(logs.String(), "no route to host: current-via") {
 		t.Fatal("value for the current pipe was not sent to its via host")
 	}
