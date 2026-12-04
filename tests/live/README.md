@@ -167,6 +167,7 @@ phases (screenshots, QMP, serial, ...) still run.
 | File transfer | a second minimega node in its own network namespace joins the mesh: `vm launch` pulls the guest kernel and initrd over iomeshage, `mesh send <peer> file get` of a file that fits once but not twice arrives intact, and one larger than the disk fails with a no space error and leaves nothing behind |
 | Documentation | 14 chapter scripts of the training course (chapters 2 to 9 and 11 to 16) and two user guide examples (`quickstart.mm`, `capture/mirror.mm`), each run as written with `read`. A command that returns an error fails the test, and so does output that does not show what the chapter demonstrates |
 | Optimizations | `optimize hugepages`: an extra VM runs with `-mem-path` and uses host hugepages, and a VM with memory that is not a multiple of 2 MiB fails to launch (skipped unless `LIVE_HUGEPAGES` is set) |
+| Untrusted cc clients | a `cc rtunnel` from a guest to miniweb on the host; then a client that is not miniccc, connected through `cc listen` as a VM with no guest and the strict cc policy: files stay in the client's response folder, file requests stay in the files directory, a heartbeat with the UUID of another VM changes only the client's own VM, a tunnel request with no `cc rtunnel` is refused, and messages without a payload or with a bad UUID close the connection and do not stop minimega |
 | Teardown | `clear namespace` removes VMs, QEMU processes, and OVS ports; miniweb does not recreate the cleared namespace; the default namespace stays listed after `clear namespace minimega` |
 
 Out of scope: Android, bare-metal VMs, and multi-node meshes, except for the
@@ -381,6 +382,10 @@ go tool covdata percent -i=/tmp/live-cover
   adding it to the list in `TestLive` with the phases it needs. Use
   `harness.CCOK`/`harness.CCEventually` for guest commands and
   `harness.Eventually` for anything asynchronous.
+- To test what the cc server does with input that miniccc never sends, connect
+  with `harness.DialRonPeer` (see `core/cc_untrusted_test.go`). `run.sh`
+  publishes port 9002 of the container on `127.0.0.1` for this
+  (`LIVE_CC_ADDR`).
 - If you change `core/topology.mm`, update `core/topology_test.go` to match.
 - A group that needs more than these containers can add a `setup.sh`, which
   `run.sh` sources (with its variables and helpers) before loading
