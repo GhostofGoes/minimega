@@ -891,6 +891,14 @@ func (vm *ContainerVM) launch() error {
 
 	mustWrite(vm.path("name"), vm.Name)
 
+	// pipes holds the pipe ends to close if launch returns before the shim starts
+	var pipes []*os.File
+	defer func() {
+		for _, f := range pipes {
+			f.Close()
+		}
+	}()
+
 	// the child process will communicate with a fake console using pipes
 	// to mimic stdio, and a fourth pipe for logging before the child execs
 	// into the init program
@@ -900,14 +908,17 @@ func (vm *ContainerVM) launch() error {
 	if err != nil {
 		return vm.setErrorf("pipe: %v", err)
 	}
+	pipes = append(pipes, parentLog, childLog)
 	parentSync1, childSync1, err := os.Pipe()
 	if err != nil {
 		return vm.setErrorf("pipe: %v", err)
 	}
+	pipes = append(pipes, parentSync1, childSync1)
 	childSync2, parentSync2, err := os.Pipe()
 	if err != nil {
 		return vm.setErrorf("pipe: %v", err)
 	}
+	pipes = append(pipes, childSync2, parentSync2)
 
 	// create the uuid path that will bind mount into sysfs in the
 	// container
@@ -989,16 +1000,18 @@ func (vm *ContainerVM) launch() error {
 		vm.overlayUnmount()
 		return vm.setErrorf("start container: %w", err)
 	}
+	pipes = nil
 
 	vm.Pid = cmd.Process.Pid
 	log.Debug("vm %v has pid %v", vm.ID, vm.Pid)
 
 	// log the child
 	childLog.Close()
-	log.LogAll(parentLog, log.DEBUG, "containerShim")
+	childSync2.Close()
+	log.LogAll(closingReader{parentLog}, log.DEBUG, "containerShim")
 
 	// not in a goroutine: a failed launch closes the listeners that this makes
-	vm.console(pseudotty)
+	drained := vm.console(pseudotty)
 
 	// network creation for containers happens /after/ the container is
 	// started, as we need the PID in order to attach a veth to the container
@@ -1038,7 +1051,7 @@ func (vm *ContainerVM) launch() error {
 		}
 		cmd.Wait()
 
-		vm.launchCleanup(vm.Networks[:taps])
+		vm.launchCleanup(pseudotty, drained, vm.Networks[:taps])
 
 		// a cgroup with processes stays: it belongs to another minimega
 		for _, cgroup := range cgroupDirs(strconv.Itoa(vm.ID)) {
@@ -1088,6 +1101,7 @@ func (vm *ContainerVM) launch() error {
 			defer vm.lock.Unlock()
 
 			cmd.Process.Kill()
+			pseudotty.Close()
 
 			// containers cannot exit unless thawed, so thaw it if necessary
 			if err := vm.thaw(); err != nil {
@@ -1117,7 +1131,7 @@ func (vm *ContainerVM) launch() error {
 			}
 		}
 
-		vm.launchCleanup(vm.Networks)
+		vm.launchCleanup(pseudotty, drained, vm.Networks)
 
 		// clean up the cgroup directory
 		for _, cgroup := range cgroups {
@@ -1135,6 +1149,20 @@ func (vm *ContainerVM) launch() error {
 	return nil
 }
 
+// closingReader closes f when a read fails, so that a reader that stops at
+// EOF, such as log.LogAll, releases f.
+type closingReader struct {
+	f *os.File
+}
+
+func (r closingReader) Read(p []byte) (int, error) {
+	n, err := r.f.Read(p)
+	if err != nil {
+		r.f.Close()
+	}
+	return n, err
+}
+
 // mkfifos creates fifo0..fifoN-1 in dir, replacing any left over from a
 // previous launch of the same VM.
 func mkfifos(dir string, n uint64) error {
@@ -1150,16 +1178,11 @@ func mkfifos(dir string, n uint64) error {
 	return nil
 }
 
-// launchCleanup closes the console listeners and removes the network namespace
-// link and the taps of nics, after the container exits or fails to start. The
-// caller must hold vm.lock.
-func (vm *ContainerVM) launchCleanup(nics []NetConfig) {
-	if vm.ptyUnixListener != nil {
-		vm.ptyUnixListener.Close()
-	}
-	if vm.ptyTCPListener != nil {
-		vm.ptyTCPListener.Close()
-	}
+// launchCleanup closes the console and removes the network namespace link and
+// the taps of nics, after the container exits or fails to start. The caller
+// must hold vm.lock.
+func (vm *ContainerVM) launchCleanup(pseudotty *os.File, drained <-chan struct{}, nics []NetConfig) {
+	vm.closeConsole(pseudotty, drained)
 
 	if err := vm.unlinkNetns(); err != nil {
 		log.Error("unlink network namespace: %v", err)
@@ -1440,12 +1463,19 @@ func (vm *ContainerVM) overlayUnmount() error {
 	return fmt.Errorf("unable to unmount overlay")
 }
 
-func (vm *ContainerVM) console(pseudotty *os.File) {
+// console starts the copy from the pty master and the console listeners. It
+// returns a channel that is closed when the copy from the pty master ends.
+func (vm *ContainerVM) console(pseudotty *os.File) <-chan struct{} {
 	// initialize scrollback
 	vm.scrollBack = NewByteFifo(1920) // 80x24 is 1920 characters, but we want a little history for e.g. vim
 	// Create the multiwriter and add the scrollback to it to start
 	vm.consoleMultiWriter = NewMutableMultiWriter(vm.scrollBack)
-	go io.Copy(vm.consoleMultiWriter, pseudotty)
+	drained := make(chan struct{})
+	w := vm.consoleMultiWriter
+	go func() {
+		defer close(drained)
+		io.Copy(w, pseudotty)
+	}()
 
 	serve := func(l net.Listener) {
 		for {
@@ -1478,7 +1508,7 @@ func (vm *ContainerVM) console(pseudotty *os.File) {
 	l, err := net.Listen("unix", vm.path("console"))
 	if err != nil {
 		log.Error("could not start unix domain socket console on vm %v: %v", vm.ID, err)
-		return
+		return drained
 	}
 	vm.ptyUnixListener = l
 
@@ -1487,7 +1517,7 @@ func (vm *ContainerVM) console(pseudotty *os.File) {
 	l, err = net.Listen("tcp", ":0")
 	if err != nil {
 		log.Error("failed to open tcp socket for container console")
-		return
+		return drained
 	}
 	vm.ptyTCPListener = l
 
@@ -1495,6 +1525,23 @@ func (vm *ContainerVM) console(pseudotty *os.File) {
 	vm.ConsolePort = l.Addr().(*net.TCPAddr).Port
 
 	go serve(l)
+	return drained
+}
+
+// closeConsole closes the console listeners, and closes the pty master when
+// drained is closed, so that the copy from the pty master keeps the last
+// output of the container.
+func (vm *ContainerVM) closeConsole(pseudotty *os.File, drained <-chan struct{}) {
+	if vm.ptyUnixListener != nil {
+		vm.ptyUnixListener.Close()
+	}
+	if vm.ptyTCPListener != nil {
+		vm.ptyTCPListener.Close()
+	}
+	go func() {
+		<-drained
+		pseudotty.Close()
+	}()
 }
 
 func (vm *ContainerVM) freeze() error {
