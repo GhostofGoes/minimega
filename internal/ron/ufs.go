@@ -70,8 +70,9 @@ func (s *Server) ListenUFS(uuid string) (int, error) {
 			c.ufsConn = conn
 			c.Unlock()
 
-			// blocks until connection is done
-			Trunk(conn, c.UUID, func(m *Message) error {
+			// blocks until connection is done. Use uuid: updateClient can
+			// replace c.UUID at the same time.
+			Trunk(conn, uuid, func(m *Message) error {
 				m.Type = MESSAGE_UFS
 				m.UfsMode = UFS_DATA
 

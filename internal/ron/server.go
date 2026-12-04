@@ -1150,7 +1150,7 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (res *client, err
 
 	update := s.updateFileFor(m.Client)
 
-	if err := s.addClient(c, &m, update); err != nil {
+	if err := s.addClient(c, &m, update, expectedUUID); err != nil {
 		return nil, err
 	}
 
@@ -1199,44 +1199,46 @@ func (s *Server) handshake(conn net.Conn, expectedUUID string) (res *client, err
 // addClient adds c, with the handshake message m, to the client list, and
 // starts the auto-update of the client when update is the path of a binary. On
 // success, it returns with c.writeMu held, so that the update starts after the
-// reply to the handshake.
-func (s *Server) addClient(c *client, m *Message, update string) error {
+// reply to the handshake. expectedUUID is the UUID that the host bound to the
+// channel, if any.
+func (s *Server) addClient(c *client, m *Message, update, expectedUUID string) error {
 	s.clientLock.Lock()
 	defer s.clientLock.Unlock()
 
-	if _, ok := s.clients[m.Client.UUID]; ok {
-		return fmt.Errorf("client %v already exists!", m.Client.UUID)
+	// a serial connection keeps the UUID of its VM, also when the mangled
+	// UUID that the guest reports is the UUID of another VM
+	uuid := m.Client.UUID
+	if expectedUUID != "" {
+		uuid = expectedUUID
 	}
 
 	var namespace string
 
 	if s.UseVMs {
-		vm, ok := s.vms[m.Client.UUID]
-		if !ok && uuidRE.MatchString(m.Client.UUID) {
+		vm, ok := s.vms[uuid]
+		if !ok && expectedUUID == "" && uuidRE.MatchString(uuid) {
 			// try again after unmangling the uuid, which qemu does in certain
 			// versions
-			vm, ok = s.vms[unmangle(m.Client.UUID)]
-			c.mangled = true
+			uuid = unmangle(uuid)
+			vm, ok = s.vms[uuid]
 		}
 		if !ok {
 			return fmt.Errorf("unregistered client %v", truncate(m.Client.UUID, maxErrorLog))
-		}
-		if c.mangled {
-			if _, ok := s.clients[unmangle(m.Client.UUID)]; ok {
-				return fmt.Errorf("client %v already exists!", unmangle(m.Client.UUID))
-			}
 		}
 
 		namespace = vm.GetNamespace()
 		c.policy = vmPolicy(vm)
 	}
 
+	if _, ok := s.clients[uuid]; ok {
+		return fmt.Errorf("client %v already exists!", uuid)
+	}
+
 	c.Namespace = namespace
+	c.mangled = uuid != m.Client.UUID
 
 	c.Client = m.Client
-	if c.mangled {
-		c.UUID = unmangle(m.Client.UUID)
-	}
+	c.UUID = uuid
 	log.Debug("new client: %v", m.Client)
 
 	c.checkin = time.Now()
