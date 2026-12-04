@@ -1315,6 +1315,10 @@ func (s *Server) clientHandler(c *client) {
 			return
 		}
 
+		// before c.tunnel, so that a reverse tunnel cannot start before
+		// the strict policy can see it
+		c.policyTunnel.Store(tunnel)
+
 		s.clientLock.Lock()
 		defer s.clientLock.Unlock()
 

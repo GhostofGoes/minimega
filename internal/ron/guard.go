@@ -8,11 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -447,39 +445,11 @@ func (s *Server) chargeEntries(uuid string, n int64) bool {
 	return true
 }
 
-func reverseKey(host string, port int) string {
-	return net.JoinHostPort(host, strconv.Itoa(port))
-}
-
-// allowReverse records a reverse tunnel that the operator created, so that
-// the strict policy accepts the CONNECT requests that it causes.
-func (c *client) allowReverse(host string, port int) {
-	c.reverseLock.Lock()
-	defer c.reverseLock.Unlock()
-
-	if c.reverses == nil {
-		c.reverses = make(map[string]int)
-	}
-	c.reverses[reverseKey(host, port)]++
-}
-
-func (c *client) disallowReverse(host string, port int) {
-	c.reverseLock.Lock()
-	defer c.reverseLock.Unlock()
-
-	k := reverseKey(host, port)
-	if c.reverses[k] <= 1 {
-		delete(c.reverses, k)
-	} else {
-		c.reverses[k]--
-	}
-}
-
+// reverseAllowed reports whether the tunnel of c requested a reverse tunnel
+// to host and port, which the operator created with Server.Reverse.
 func (c *client) reverseAllowed(host string, port int) bool {
-	c.reverseLock.Lock()
-	defer c.reverseLock.Unlock()
-
-	return c.reverses[reverseKey(host, port)] > 0
+	t := c.policyTunnel.Load()
+	return t != nil && t.ReverseRequested(host, port)
 }
 
 // tunnelPolicy returns the minitunnel policy for requests from c.
