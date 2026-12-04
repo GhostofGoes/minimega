@@ -311,7 +311,7 @@ func (c *client) pipeHandler(plumber *miniplumber.Plumber, m *Message) error {
 		return invalidf("pipe mode %v", m.PipeMode)
 	}
 	if plumber == nil {
-		warnLimited(c.uuid+":pipe", "cc client %v: pipes are not available", c.uuid)
+		warnLimited(c.uuid+":pipe", "cc client %v: dropping pipe messages: this server has no plumber, so pipes do not work (for example with rond)", c.uuid)
 		return nil
 	}
 
