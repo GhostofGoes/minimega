@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/miniplumber"
@@ -103,9 +104,10 @@ type client struct {
 	// policy is the cc policy of the client's VM, set during handshake
 	policy string
 
-	// reverse tunnel destinations that the operator created for this client
-	reverseLock sync.Mutex
-	reverses    map[string]int
+	// policyTunnel is the tunnel of this connection for the strict policy,
+	// which accepts only the CONNECT requests of the reverse tunnels that the
+	// tunnel requested. It is set after the tunnel handshake.
+	policyTunnel atomic.Pointer[minitunnel.Tunnel]
 
 	// pipe readers and writers; pipesClosed is set once the client is
 	// dropped so late pipe messages are ignored
