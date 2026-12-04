@@ -139,6 +139,10 @@ func TestLive(t *testing.T) {
 		// last VM operation: it replaces host-c2 with its restored copy
 		p("SaveRestore", testSaveRestore, cc),
 
+		// cc clients that are not miniccc
+		p("CCReverseTunnel", testCCReverseTunnel, cc),
+		p("CCUntrustedClient", testCCUntrustedClient, cc),
+
 		// tools shipped in the image
 		p("Passwordify", testPasswordify, cc),
 
