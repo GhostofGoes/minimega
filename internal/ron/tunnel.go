@@ -138,9 +138,6 @@ func (s *Server) Reverse(filter *Filter, source int, host string, dest int) erro
 			continue
 		}
 
-		// the strict policy accepts the CONNECT requests for this tunnel
-		c.allowReverse(host, dest)
-
 		c.reversePending = true
 		tunnels[uuid] = pending{c, c.tunnel}
 	}
@@ -161,11 +158,7 @@ func (s *Server) Reverse(filter *Filter, source int, host string, dest int) erro
 
 	results := make(chan result, len(tunnels))
 	for uuid, p := range tunnels {
-		done := func(err error) {
-			if err != nil {
-				p.c.disallowReverse(host, dest)
-			}
-
+		done := func(error) {
 			s.clientLock.Lock()
 			defer s.clientLock.Unlock()
 

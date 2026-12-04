@@ -41,7 +41,10 @@ type Tunnel struct {
 	forwards map[int]*forward
 
 	// reverses that the remote end acknowledged, protected by reverseLock
-	reverses    []ReverseTunnel
+	reverses []ReverseTunnel
+	// requested are the reverses that this end asked for and that did not
+	// fail, protected by reverseLock
+	requested   []ReverseTunnel
 	reverseLock sync.Mutex
 
 	sendLock sync.Mutex
@@ -242,7 +245,17 @@ func (t *Tunnel) Forward(source int, host string, dest int) error {
 
 // Create a reverse forwarded port from a source port on the remote end,
 // destination host, and destination port on the local end.
-func (t *Tunnel) Reverse(source int, host string, dest int) error {
+func (t *Tunnel) Reverse(source int, host string, dest int) (err error) {
+	// the remote end can connect before this end handles its ACK, so allow
+	// the destination before the request is sent
+	r := ReverseTunnel{Source: source, Host: host, Dest: dest}
+	t.requestReverse(r)
+	defer func() {
+		if err != nil {
+			t.cancelReverse(r)
+		}
+	}()
+
 	// create a temporary TID registration in order to get an ACK back
 	TID := rand.Int()
 	in, err := t.chans.add(TID)
@@ -270,7 +283,7 @@ func (t *Tunnel) Reverse(source int, host string, dest int) error {
 		return errors.New(m.Error)
 	}
 
-	t.addReverse(ReverseTunnel{Source: source, Host: host, Dest: dest})
+	t.addReverse(r)
 
 	return nil
 }
