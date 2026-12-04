@@ -120,6 +120,11 @@ func fakeHostTaps(t *testing.T) func() string {
 	vlans.Default = vlans.NewVLANs()
 	*f_base = t.TempDir()
 
+	// a delayed write of the bridges file must not run after f_base is restored
+	noop := func() error { return nil }
+	bridgesFile.reset(noop)
+	t.Cleanup(func() { bridgesFile.reset(noop) })
+
 	return func() string {
 		t.Helper()
 
