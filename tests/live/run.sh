@@ -8,28 +8,37 @@
 #   sudo tests/live/run.sh [image]
 #
 # Steps:
-#   1. pull the image (the one CI published, by default)
+#   1. pull the minimega and miniweb images (the ones CI published, by default)
 #   2. build the KVM guest kernel/initrd with the image's vmbetter (tests/live/image/live.conf)
-#   3. start minimega from the image exactly as docker/README.md documents
-#   4. load tests/live/$LIVE_GROUP/topology.mm with "mm read" (the CLI path)
-#   5. run the Go tests in tests/live/$LIVE_GROUP over the command socket (the phenix path)
-#   6. collect diagnostics, tear the experiment down, and stop the container
+#   3. unpack the initrd as the filesystem of the containers, if the group has any
+#   4. start minimega and miniweb from the images exactly as docker/README.md documents
+#   5. load tests/live/$LIVE_GROUP/topology.mm with "mm read" (the CLI path)
+#      after sourcing tests/live/$LIVE_GROUP/setup.sh, if the group has one
+#   6. run the Go tests in tests/live/$LIVE_GROUP over the command socket (the phenix path)
+#   7. collect diagnostics, tear the experiment down, and stop the container
 #
 # Requirements: Linux, root, Docker, /dev/kvm (not with LIVE_QEMU), the
 # openvswitch kernel module, and Go (unless LIVE_TEST_BIN points at a prebuilt test binary).
+# A group with containers also needs cpio and gzip.
 #
 # Environment:
 #   LIVE_GROUP            test group, a directory under tests/live with a
 #                         topology.mm and the group's Go tests (default: core)
 #   LIVE_IMAGE            image to test (default: first argument, then
 #                         ghcr.io/sandia-minimega/minimega:master)
-#   LIVE_PULL=0           use a local image without pulling
-#   LIVE_CONTAINER        container name (default: minimega)
+#   LIVE_MINIWEB_IMAGE    miniweb image to test (default: the minimega image
+#                         with the name miniweb, e.g. ghcr.io/sandia-minimega/miniweb:master;
+#                         required when the minimega image is given by digest)
+#   LIVE_PULL=0           use local images without pulling
+#   LIVE_CONTAINER        container name (default: minimega); the miniweb
+#                         container gets the same name with a "-miniweb" suffix
 #   LIVE_MM_BASE          minimega base dir, same path on host and in the
 #                         container (default: /tmp/minimega)
 #   LIVE_ARTIFACTS        output directory (default: ./live-artifacts)
 #   LIVE_TEST_BIN         prebuilt "go test -c -tags live" binary
 #   LIVE_TEST_ARGS        extra arguments for the test binary (e.g. -test.run)
+#   LIVE_LOGLEVEL         minimega log level (default: info, or debug for a
+#                         group with containers)
 #   LIVE_KEEP=1           leave the experiment and container running
 #   LIVE_FORCE=1          replace an existing container and delete a non-empty
 #                         base directory
@@ -39,6 +48,11 @@
 #   LIVE_QEMU, LIVE_CPU   "vm config qemu" and "vm config cpu" for every VM
 #                         (e.g. /usr/bin/qemu-system-x86_64 and qemu64 to run
 #                         x86 guests without KVM)
+#   LIVE_HUGEPAGES        number of 2 MiB hugepages that the host reserved
+#                         (/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages)
+#                         for the Hugepages phase of the core group; unset or 0
+#                         skips the phase, and a value
+#                         below 192 makes the phase fail
 
 set -uo pipefail
 
@@ -46,7 +60,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 IMAGE="${1:-${LIVE_IMAGE:-ghcr.io/sandia-minimega/minimega:master}}"
+MINIWEB_IMAGE="${LIVE_MINIWEB_IMAGE:-$(sed -E 's#(^|/)minimega([:@]|$)#\1miniweb\2#' <<<"${IMAGE}")}"
 CONTAINER="${LIVE_CONTAINER:-minimega}"
+MINIWEB_CONTAINER="${CONTAINER}-miniweb"
 MM_BASE="${LIVE_MM_BASE:-/tmp/minimega}"
 MM_FILES="${MM_BASE}/files"
 STAGE="${MM_FILES}/live"
@@ -61,6 +77,9 @@ mm() { timeout "${MM_TIMEOUT:-0}" docker exec -i "${CONTAINER}" minimega -e "$@"
 # --- preflight ---------------------------------------------------------------
 
 GROUP="${LIVE_GROUP:-core}"
+[[ "${MINIWEB_IMAGE}" != "${IMAGE}" ]] || die "unable to derive the miniweb image from ${IMAGE}; set LIVE_MINIWEB_IMAGE"
+# a digest names one image, so the miniweb image has a different digest
+[[ -n "${LIVE_MINIWEB_IMAGE:-}" || "${IMAGE}" != *@* ]] || die "unable to derive the miniweb image from the digest reference ${IMAGE}; set LIVE_MINIWEB_IMAGE"
 [[ "${GROUP}" =~ ^[A-Za-z0-9_-]+$ ]] || die "LIVE_GROUP must be a plain directory name, got '${GROUP}'"
 [[ -f "${SCRIPT_DIR}/${GROUP}/topology.mm" ]] || die "no test group ${GROUP}: ${SCRIPT_DIR}/${GROUP}/topology.mm not found"
 
@@ -68,6 +87,14 @@ GROUP="${LIVE_GROUP:-core}"
 command -v docker >/dev/null || die "docker not found"
 # an explicit QEMU override (e.g. TCG guests) does not need the KVM device
 [[ -n "${LIVE_QEMU:-}" || -c /dev/kvm ]] || die "/dev/kvm not found; KVM is required (or set LIVE_QEMU to run without it)"
+# a group with containers ("vm config filesystem") unpacks the initrd for them
+CONTAINERS=0
+if grep -q '^vm config filesystem ' "${SCRIPT_DIR}/${GROUP}/topology.mm"; then
+    CONTAINERS=1
+    command -v cpio >/dev/null && command -v gzip >/dev/null || die "cpio and gzip are required for the containers of group ${GROUP}"
+fi
+# minimega logs why a container failed to launch at the debug level only
+LOGLEVEL="${LIVE_LOGLEVEL:-$([[ "${CONTAINERS}" == "1" ]] && echo debug || echo info)}"
 
 # The script runs as root and deletes MM_BASE, so never accept a path that
 # could be a system or home directory.
@@ -85,9 +112,9 @@ case "${MM_BASE}" in
     ;;
 esac
 
-if docker inspect "${CONTAINER}" >/dev/null 2>&1 || [[ -S "${MM_BASE}/minimega" ]]; then
-    [[ "${LIVE_FORCE:-0}" == "1" ]] || die "container ${CONTAINER} or ${MM_BASE}/minimega exists; set LIVE_FORCE=1 to replace it"
-    docker rm -f "${CONTAINER}" >/dev/null 2>&1
+if docker inspect "${CONTAINER}" >/dev/null 2>&1 || docker inspect "${MINIWEB_CONTAINER}" >/dev/null 2>&1 || [[ -S "${MM_BASE}/minimega" ]]; then
+    [[ "${LIVE_FORCE:-0}" == "1" ]] || die "container ${CONTAINER}, container ${MINIWEB_CONTAINER}, or ${MM_BASE}/minimega exists; set LIVE_FORCE=1 to replace it"
+    docker rm -f "${MINIWEB_CONTAINER}" "${CONTAINER}" >/dev/null 2>&1
 fi
 # a leftover base directory (even without a socket) is only removed on request
 if [[ -n "$(ls -A "${MM_BASE}" 2>/dev/null)" ]]; then
@@ -103,10 +130,15 @@ lsmod | grep -q '^openvswitch' || log "warning: openvswitch module not loaded; O
 # --- image -------------------------------------------------------------------
 
 if [[ "${LIVE_PULL:-1}" == "1" ]]; then
-    log "pulling ${IMAGE}"
-    docker pull -q "${IMAGE}" || die "unable to pull ${IMAGE}"
+    for img in "${IMAGE}" "${MINIWEB_IMAGE}"; do
+        log "pulling ${img}"
+        docker pull -q "${img}" || die "unable to pull ${img}"
+    done
 fi
-docker image inspect "${IMAGE}" --format 'image {{.Id}} created {{.Created}}' | tee "${ARTIFACTS}/image.txt"
+for img in "${IMAGE}" "${MINIWEB_IMAGE}"; do
+    docker image inspect "${img}" --format "${img} {{.Id}} created {{.Created}}" || die "image ${img} not found"
+done > "${ARTIFACTS}/image.txt"
+cat "${ARTIFACTS}/image.txt"
 
 if [[ -n "${LIVE_GUEST_DIR:-}" ]]; then
     log "using guest image from ${LIVE_GUEST_DIR}"
@@ -122,18 +154,10 @@ else
     docker run --rm --privileged -v "${BUILD_DIR}:/build" -w /build "${IMAGE}" bash -euxc '
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq
-        apt-get install -y -qq --no-install-recommends debootstrap ca-certificates wget cpio gzip xz-utils >/dev/null
-        # The image is Ubuntu 22.04, whose debian-archive-keyring predates the
-        # bookworm signing keys, so fetch the Debian keyring, pinned by hash.
-        # ponytail: pinned to the current pool version; bump both lines when
-        # Debian replaces it (the download then 404s).
-        K=debian-archive-keyring_2023.3+deb12u2_all.deb
-        wget -q "https://deb.debian.org/debian/pool/main/d/debian-archive-keyring/$K"
-        echo "f699e2f88dca05212f2a452b58475f2993cb6993dfbafb1d0205a3291eb8b4b8  $K" | sha256sum -c -
-        dpkg-deb -x "$K" /keyring
+        apt-get install -y -qq --no-install-recommends debootstrap debian-archive-keyring ca-certificates cpio gzip xz-utils >/dev/null
         mkdir -p overlay/usr/bin
         cp /opt/minimega/bin/miniccc /opt/minimega/bin/minirouter /opt/minimega/bin/protonuke overlay/usr/bin/
-        /opt/minimega/bin/vmbetter -branch bookworm -mirror https://deb.debian.org/debian -debootstrap-append=--keyring=/keyring/usr/share/keyrings/debian-archive-keyring.gpg -O live live.conf
+        /opt/minimega/bin/vmbetter -branch bookworm -mirror https://deb.debian.org/debian -debootstrap-append=--keyring=/usr/share/keyrings/debian-archive-keyring.gpg -O live live.conf
     ' > "${ARTIFACTS}/logs/guest-build.log" 2>&1 \
         || { tail -50 "${ARTIFACTS}/logs/guest-build.log"; rm -rf "${BUILD_DIR}"; die "guest image build failed"; }
     mv "${BUILD_DIR}/live.kernel" "${BUILD_DIR}/live.initrd" "${STAGE}/" || die "vmbetter produced no live.kernel/live.initrd"
@@ -142,6 +166,14 @@ else
     rm -rf "${BUILD_DIR}"
     grep -E 'unpacked rootfs|bundled' "${ARTIFACTS}/logs/guest-build.log"
     log "guest image built in $(( $(date +%s) - build_start ))s: $(du -h "${STAGE}/live.initrd" | cut -f1) initrd, $(du -h "${STAGE}/live.kernel" | cut -f1) kernel"
+fi
+
+# The containers run the guest image too: its initrd, unpacked, is their
+# filesystem (live/rootfs in the files directory).
+if [[ "${CONTAINERS}" == "1" ]]; then
+    log "unpacking the guest image for containers"
+    mkdir -p "${STAGE}/rootfs"
+    gzip -dc "${STAGE}/live.initrd" | (cd "${STAGE}/rootfs" && cpio -idm --no-absolute-filenames --quiet) || die "unable to unpack ${STAGE}/live.initrd"
 fi
 
 # Host overrides go into the common VM configuration, right after the first
@@ -167,11 +199,14 @@ fi
 
 cleanup() {
     if [[ "${LIVE_KEEP:-0}" == "1" ]]; then
-        log "LIVE_KEEP=1: leaving ${CONTAINER} running"
+        log "LIVE_KEEP=1: leaving ${CONTAINER} and ${MINIWEB_CONTAINER} running"
         return
     fi
+    # a group's setup.sh may define group_cleanup for what it started
+    declare -F group_cleanup >/dev/null && group_cleanup
+    docker logs "${MINIWEB_CONTAINER}" > "${ARTIFACTS}/logs/miniweb-container.log" 2>&1 || true
     docker logs "${CONTAINER}" > "${ARTIFACTS}/logs/container.log" 2>&1 || true
-    docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
+    docker rm -f "${MINIWEB_CONTAINER}" "${CONTAINER}" >/dev/null 2>&1 || true
     # this run created MM_BASE and the artifacts are copied out of it; remove
     # it so the stale socket does not block the next run
     rm -rf "${MM_BASE}"
@@ -181,14 +216,21 @@ trap cleanup EXIT
 # Same flags as docker/README.md, plus the hostname topology.mm schedules on
 # and a host-visible log file.
 # -hashfiles (MM_APPEND) is on so the tests exercise file hashing.
+# The private cgroup namespace puts the cgroups of the containers where the
+# tests look for them, also when the Docker daemon defaults to the host one.
+# Port 9002 is for the "cc listen" that the tests start, so that a test can
+# connect as a cc client that is not miniccc. Only the test host can reach it.
 log "starting ${CONTAINER}"
 docker run -d \
     --name "${CONTAINER}" \
     --hostname minimega \
+    --init \
     --privileged \
     --cap-add ALL \
+    --cgroupns private \
     -p 9000:9000/udp \
     -p 9001:9001 \
+    -p 127.0.0.1:9002:9002 \
     -v /dev:/dev \
     -v /lib/modules:/lib/modules:ro \
     -v "${ARTIFACTS}/logs:/var/log/minimega" \
@@ -196,7 +238,7 @@ docker run -d \
     -e MM_BASE="${MM_BASE}" \
     -e MM_FILEPATH="${MM_FILES}" \
     -e MM_LOGFILE=/var/log/minimega/minimega.log \
-    -e MM_LOGLEVEL="${LIVE_LOGLEVEL:-info}" \
+    -e MM_LOGLEVEL="${LOGLEVEL}" \
     -e MM_APPEND="-hashfiles" \
     --health-cmd "mm version" \
     "${IMAGE}" >/dev/null || die "unable to start container"
@@ -206,6 +248,26 @@ for _ in $(seq 1 60); do
     sleep 2
 done
 mm version || { docker logs "${CONTAINER}" | tail -50; die "minimega did not start"; }
+
+# miniweb shares the network namespace of the minimega container, which
+# publishes port 9001, and reaches minimega over the socket in MM_BASE.
+log "starting ${MINIWEB_CONTAINER}"
+docker run -d \
+    --name "${MINIWEB_CONTAINER}" \
+    --network "container:${CONTAINER}" \
+    -v "${MM_BASE}:${MM_BASE}" \
+    -e MINIWEB_BASE="${MM_BASE}" \
+    "${MINIWEB_IMAGE}" >/dev/null || die "unable to start miniweb"
+
+# --- group setup -------------------------------------------------------------
+
+# A group can prepare more than the one container (e.g. mesh peers) in an
+# optional setup.sh, sourced here with this script's variables and helpers.
+if [[ -f "${SCRIPT_DIR}/${GROUP}/setup.sh" ]]; then
+    log "running ${GROUP}/setup.sh"
+    # shellcheck source=/dev/null
+    source "${SCRIPT_DIR}/${GROUP}/setup.sh" || die "${GROUP}/setup.sh failed"
+fi
 
 # --- load the topology through the CLI ---------------------------------------
 
@@ -239,10 +301,15 @@ MM_TIMEOUT=30
     echo "## cc clients"; mm namespace "${NAMESPACE}" cc clients
     echo "## vlans"; mm namespace "${NAMESPACE}" vlans
     echo "## taps"; mm namespace "${NAMESPACE}" tap
-    echo "## router rtr-ab"; mm namespace "${NAMESPACE}" router rtr-ab
-    echo "## router rtr-cd"; mm namespace "${NAMESPACE}" router rtr-cd
+    for router in $(awk '$1 == "router" { print $2 }' "${STAGE}/topology.mm" | sort -u); do
+        echo "## router ${router}"; mm namespace "${NAMESPACE}" router "${router}"
+    done
     echo "## host"; mm host
     echo "## ovs"; timeout 30 docker exec "${CONTAINER}" ovs-vsctl show
+    if [[ "${CONTAINERS}" == "1" ]]; then
+        echo "## cgroups"; timeout 30 docker exec "${CONTAINER}" sh -c \
+            'stat -f -c %T /sys/fs/cgroup; cat /proc/self/cgroup; find /sys/fs/cgroup -type d -path "*/minimega*"'
+    fi
 } > "${ARTIFACTS}/diagnostics.txt" 2>&1
 cp -r "${MM_FILES}/${NAMESPACE}/miniccc_responses" "${ARTIFACTS}/" 2>/dev/null || true
 

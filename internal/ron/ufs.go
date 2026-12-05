@@ -70,8 +70,9 @@ func (s *Server) ListenUFS(uuid string) (int, error) {
 			c.ufsConn = conn
 			c.Unlock()
 
-			// blocks until connection is done
-			Trunk(conn, c.UUID, func(m *Message) error {
+			// blocks until connection is done. Use uuid: updateClient can
+			// replace c.UUID at the same time.
+			Trunk(conn, uuid, func(m *Message) error {
 				m.Type = MESSAGE_UFS
 				m.UfsMode = UFS_DATA
 
@@ -145,7 +146,7 @@ func (c *client) ufsMessage(m *Message) {
 	c.Unlock()
 
 	if conn == nil {
-		log.Debug("dropping ufs message for %v: no active connection", c.UUID)
+		warnLimited(c.uuid+":ufs", "cc client %v: ufs data without a ufs connection", c.uuid)
 		return
 	}
 

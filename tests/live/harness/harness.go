@@ -40,6 +40,9 @@ var (
 	container = envOr("LIVE_CONTAINER", "minimega")
 	// URL where miniweb is reachable from the test host.
 	MiniwebURL = envOr("LIVE_MINIWEB_URL", "http://127.0.0.1:9001")
+	// address where a "cc listen" port of minimega is reachable from the test
+	// host; the tests open the port
+	CCAddr = envOr("LIVE_CC_ADDR", "127.0.0.1:9002")
 	// directory for artifacts worth keeping (screenshots, pcaps)
 	artifactDir = envOr("LIVE_ARTIFACTS", filepath.Join(os.TempDir(), "minimega-live-artifacts"))
 	// how long to wait for the topology to settle (boot, DHCP, OSPF)
@@ -340,6 +343,9 @@ func ccRead(id int) (map[string]CCResult, error) {
 }
 
 // CCExec runs a shell command on exactly one VM and returns its result.
+// minimega expands $name and ${name} in every command it gets, from its own
+// environment, so the script cannot use shell variables. $(command) is not
+// changed.
 func CCExec(t testing.TB, vm, script string) CCResult {
 	t.Helper()
 	r, err := ccExecTry(vm, script, 90*time.Second)

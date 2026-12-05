@@ -4,18 +4,29 @@ name: Live Tests
 # boot a 23-VM KVM topology (tests/live/core/topology.mm), and exercise it over the
 # command socket. See tests/live/README.md.
 #
-# Called by the Docker workflow: on master with the image it just pushed, on
-# pull requests with no image, so this job builds the checked-out code from
-# docker/Dockerfile and tests it in the same job. Run by hand (Actions > Live
-# Tests > Run workflow, or `gh workflow run live.yml --ref <branch>`), it
-# builds the dispatched branch the same way, so it works on a fork without a
-# pull request. Set "image" to test an existing image instead.
+# One job runs per test group: core, and containers
+# (tests/live/containers/topology.mm), which runs containers next to a KVM VM.
+# The containers job also checks with tests/live/stop.sh that the containers
+# stop with minimega in Docker; the DEB Build workflow checks it for systemd.
+#
+# Called by the Docker workflow: on master with the minimega and miniweb images
+# it just pushed, on pull requests with no images, so this job builds the
+# checked-out code from docker/Dockerfile and tests it in the same job. Run by
+# hand (Actions > Live Tests > Run workflow, or `gh workflow run live.yml --ref
+# <branch>`), it builds the dispatched branch the same way, so it works on a
+# fork without a pull request. Set "image" (and optionally "miniweb-image") to
+# test existing images instead.
 
 on:
   workflow_call:
     inputs:
       image:
         description: Image reference to test (empty builds the checked-out code)
+        required: false
+        type: string
+        default: ""
+      miniweb-image:
+        description: miniweb image reference to test with image (empty derives it from image, which a digest reference does not allow)
         required: false
         type: string
         default: ""
@@ -26,6 +37,11 @@ on:
         required: false
         default: ""
         type: string
+      miniweb-image:
+        description: miniweb image to test with image, e.g. ghcr.io/sandia-minimega/miniweb:master (empty derives it from image, which a digest reference does not allow)
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -33,12 +49,20 @@ permissions:
 
 jobs:
   live:
-    name: Live tests (KVM)
+    name: Live tests (${{ matrix.group }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # one job per test group, a directory under tests/live
+        group: [core, containers]
     env:
+      LIVE_GROUP: ${{ matrix.group }}
       IMAGE: ${{ inputs.image || 'minimega:live' }}
       BUILD: ${{ inputs.image == '' }}
+      # empty lets run.sh derive the miniweb image from the minimega image
+      LIVE_MINIWEB_IMAGE: ${{ inputs.image == '' && 'miniweb:live' || inputs.miniweb-image }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -72,17 +96,43 @@ jobs:
           lsmod | grep -E '^(kvm|openvswitch)'
           nproc; free -h
 
+      - name: Reserve hugepages
+        run: |
+          # the Hugepages phase launches one 384 MB VM from 2 MiB hugepages
+          # (192 pages); reserve some more as margin, before the builds fragment
+          # the memory
+          echo 320 | sudo tee /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+          grep Huge /proc/meminfo
+          total="$(cat /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages)"
+          if [ "${total:-0}" -lt 192 ]; then
+            echo "::error::reserved ${total:-0} hugepages of 2 MiB, the Hugepages phase needs at least 192"
+            exit 1
+          fi
+          echo "LIVE_HUGEPAGES=${total}" >> "$GITHUB_ENV"
+
       - name: Build container image
         if: env.BUILD == 'true'
         uses: docker/build-push-action@v7.3.0
         with:
           context: .
           file: docker/Dockerfile
+          target: minimega
           push: false
           load: true
           tags: ${{ env.IMAGE }}
 
-      - name: Use the local image
+      - name: Build miniweb container image
+        if: env.BUILD == 'true'
+        uses: docker/build-push-action@v7.3.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: miniweb
+          push: false
+          load: true
+          tags: ${{ env.LIVE_MINIWEB_IMAGE }}
+
+      - name: Use the local images
         if: env.BUILD == 'true'
         run: echo "LIVE_PULL=0" >> "$GITHUB_ENV"
 
@@ -95,14 +145,21 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build test binary
-        run: go test -c -tags live -o "${{ runner.temp }}/live.test" ./tests/live/core
+        run: go test -c -tags live -o "${{ runner.temp }}/live.test" "./tests/live/${LIVE_GROUP}"
 
       - name: Run live tests
         run: |
-          sudo --preserve-env=GITHUB_STEP_SUMMARY,LIVE_PULL \
+          sudo --preserve-env=GITHUB_STEP_SUMMARY,LIVE_PULL,LIVE_HUGEPAGES,LIVE_MINIWEB_IMAGE,LIVE_GROUP \
             LIVE_TEST_BIN="${{ runner.temp }}/live.test" \
             LIVE_ARTIFACTS="${{ github.workspace }}/live-artifacts" \
             tests/live/run.sh "$IMAGE"
+
+      - name: Check that containers stop with minimega
+        if: matrix.group == 'containers'
+        run: |
+          for mode in docker docker-host-cgroupns; do
+            sudo LIVE_ARTIFACTS="${{ github.workspace }}/live-artifacts" tests/live/stop.sh "$mode" "$IMAGE"
+          done
 
       - name: Fix artifact permissions
         if: always()
@@ -112,7 +169,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7.0.1
         with:
-          name: live-test-artifacts
+          name: live-test-artifacts-${{ matrix.group }}
           path: live-artifacts
           retention-days: 14
           if-no-files-found: warn

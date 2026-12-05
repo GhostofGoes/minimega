@@ -13,7 +13,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -64,6 +67,7 @@ func TestLive(t *testing.T) {
 		p("FileHash", testFileHash, version),
 		p("Disk", testDisk, inv),
 		p("Miniweb", testMiniweb, inv),
+		p("Pipes", testPipes, version),
 
 		// guests come up
 		p("CCClients", testCCClients, inv),
@@ -85,6 +89,8 @@ func TestLive(t *testing.T) {
 		p("CCFileTransfer", testCCFileTransfer, cc),
 		p("CCGuestTags", testCCGuestTags, cc),
 		p("CCTunnel", testCCTunnel, cc),
+		p("CCPipeOrder", testCCPipeOrder, cc),
+		p("CCPipes", testCCPipes, cc),
 
 		// what the guest sees of its VM configuration
 		p("GuestQemuAppend", testGuestQemuAppend, cc),
@@ -105,6 +111,7 @@ func TestLive(t *testing.T) {
 		p("HTTPProtonuke", testHTTPProtonuke, network),
 		p("Firewall", testFirewall, network),
 		p("HostTap", testHostTap, network),
+		p("HostTapCreate", testHostTapCreate, inv),
 		p("QoS", testQoS, network),
 		p("CapturePcap", testCapturePcap, network),
 
@@ -112,6 +119,7 @@ func TestLive(t *testing.T) {
 		p("Screenshot", testScreenshot, inv),
 		p("Serial", testSerial, inv),
 		p("QMP", testQMP, inv),
+		p("HMP", testHMP, inv),
 		p("VNCShim", testVNCShim, inv),
 		p("VNCRecordFB", testVNCRecordFB, inv),
 		p("VNCKeyboard", testVNCKeyboard, cc),
@@ -127,9 +135,23 @@ func TestLive(t *testing.T) {
 		p("Save", testSave, cc),
 		p("VMNameRules", testVMNameRules, inv),
 		p("KillFlushRelaunch", testKillFlushRelaunch, cc),
+		p("VNCFixedPort", testVNCFixedPort, inv),
+		// last VM operation: it replaces host-c2 with its restored copy
+		p("SaveRestore", testSaveRestore, cc),
+
+		// cc clients that are not miniccc
+		p("CCReverseTunnel", testCCReverseTunnel, cc),
+		p("CCUntrustedClient", testCCUntrustedClient, cc),
 
 		// tools shipped in the image
 		p("Passwordify", testPasswordify, cc),
+
+		// a second mesh node pulling files with iomeshage
+		p("FileTransfer", testFileTransfer, version),
+
+		// optimizations: last, so that their VMs do not change the VM counts
+		// of the other phases
+		p("Hugepages", testHugepages, inv),
 
 		// teardown
 		p("ClearNamespace", testClearNamespace, version),
@@ -289,6 +311,7 @@ func testVMConfig(t *testing.T) {
 	check("host-c2", "disks", "writeback")
 	check("host-c5", "usb-use-xhci", "true")
 	check("host-d5", "uuid", d5UUID)
+	check("host-d3", "vnc_port", d3VNCPort)
 	for i := 1; i <= 5; i++ {
 		check("host-b"+itoa(i), "mac", "00:1f:53:00:02:1"+itoa(i))
 	}
@@ -840,6 +863,480 @@ func testCCResponses(t *testing.T) {
 	harness.MustRun(t, fmt.Sprintf("cc delete response %d", id))
 }
 
+// testCCPipeOrder writes numbered lines to a named pipe, first from minimega
+// and then from another VM through miniccc, and checks that a reader in a VM
+// receives them in order.
+func testCCPipeOrder(t *testing.T) {
+	const (
+		pipe   = "live-order"
+		reader = "host-c4"
+		writer = "host-d3"
+		count  = 300
+		out    = "/tmp/pipe-order" // .in and .txt files
+	)
+
+	// A FIFO held open on stdin keeps the reader's "miniccc -pipe" from
+	// exiting on EOF. tee writes each line to the file without a buffer, head
+	// exits once it has every line, and timeout bounds the reader if it never
+	// does. minimega expands $VAR in commands, so these scripts cannot use
+	// shell variables.
+	harness.CCRun(t, "name="+reader, fmt.Sprintf(`background sh -c "rm -f %[1]v.in; mkfifo %[1]v.in; exec 3<>%[1]v.in; timeout 180 miniccc -pipe %[2]v <&3 | tee %[1]v.txt | head -n %[3]d > /dev/null"`, out, pipe, 2*count), 1, time.Minute)
+	defer func() {
+		// more values hit head's closed stdin, so tee and then the reader
+		// exit, and the reader closes its end of the pipe
+		harness.Eventually(t, 4*time.Minute, 3*time.Second, func() error {
+			if _, err := harness.Run("pipe " + pipe + " done"); err != nil {
+				return err
+			}
+			_, err := harness.Run("clear pipe " + pipe)
+			return err
+		})
+	}()
+
+	harness.Eventually(t, time.Minute, 2*time.Second, func() error {
+		for _, r := range harness.MustTable(t, "pipe") {
+			if r["name"] == harness.Namespace+"//"+pipe && r["readers"] != "0" {
+				return nil
+			}
+		}
+		return fmt.Errorf("no reader on pipe %v", pipe)
+	})
+
+	for i := 1; i <= count; i++ {
+		harness.MustRun(t, fmt.Sprintf("pipe %v %d", pipe, i))
+	}
+	// "pipe" returns once a value is queued, and the two writers are not
+	// ordered against each other: let these reach the guest first
+	harness.CCEventually(t, reader, fmt.Sprintf("test $(wc -l < %v.txt) -ge %d", out, count), time.Minute)
+	harness.CCOK(t, writer, fmt.Sprintf("seq %d %d | miniccc -pipe %v > /dev/null", count+1, 2*count, pipe))
+
+	harness.CCEventually(t, reader, fmt.Sprintf("test $(wc -l < %v.txt) -ge %d", out, 2*count), 2*time.Minute)
+	got := strings.Split(strings.TrimSuffix(harness.CCOK(t, reader, "cat "+out+".txt"), "\n"), "\n")
+	if len(got) != 2*count {
+		t.Fatalf("reader received %d lines, want %d", len(got), 2*count)
+	}
+	for i, v := range got {
+		if v != strconv.Itoa(i+1) {
+			t.Fatalf("line %d is %q, want %d (first %d lines: %v)", i+1, v, i+1, min(len(got), 20), got[:min(len(got), 20)])
+		}
+	}
+
+	for _, r := range harness.MustTable(t, "pipe") {
+		if r["name"] == harness.Namespace+"//"+pipe && r["previous"] != strconv.Itoa(2*count) {
+			t.Errorf("pipe %v previous = %q, want %d", pipe, r["previous"], 2*count)
+		}
+	}
+}
+
+// --- pipes -------------------------------------------------------------------
+
+// pipeName returns a name for a pipe that no earlier run against the same
+// minimega has used: pipes outlive the clients that used them.
+func pipeName(what string) string {
+	return fmt.Sprintf("live-%v-%d", what, time.Now().UnixNano())
+}
+
+// attachPipe attaches a client to a pipe, like `minimega -pipe`, and waits
+// until minimega lists it as a reader and a writer. The client is closed when
+// the test ends, if the test has not closed it.
+func attachPipe(t *testing.T, pipe string) *harness.PipeClient {
+	t.Helper()
+
+	count := func(column string) int {
+		n, _ := strconv.Atoi(harness.PipeInfo(t, pipe)[column])
+		return n
+	}
+	readers, writers := count("readers"), count("writers")
+
+	p, err := harness.AttachPipe(pipe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.Close() })
+	harness.Eventually(t, time.Minute, 200*time.Millisecond, func() error {
+		if got := count("readers"); got != readers+1 {
+			return fmt.Errorf("pipe %v has %d readers, want %d", pipe, got, readers+1)
+		}
+		if got := count("writers"); got != writers+1 {
+			return fmt.Errorf("pipe %v has %d writers, want %d", pipe, got, writers+1)
+		}
+		return nil
+	})
+
+	return p
+}
+
+// expectLines waits until a pipe client has read exactly want.
+func expectLines(t *testing.T, p *harness.PipeClient, want ...string) {
+	t.Helper()
+
+	harness.Eventually(t, time.Minute, 200*time.Millisecond, func() error {
+		if got := p.Lines(); !reflect.DeepEqual(got, want) {
+			return fmt.Errorf("pipe client read %q, want %q", got, want)
+		}
+		return nil
+	})
+}
+
+// closePipe ends a pipe client's session, which must not fail.
+func closePipe(t *testing.T, p *harness.PipeClient) {
+	t.Helper()
+
+	if err := p.Close(); err != nil {
+		t.Errorf("pipe client: %v", err)
+	}
+}
+
+// commandSocketErrors counts the errors minimega has logged for its command
+// socket.
+func commandSocketErrors(t *testing.T) int {
+	t.Helper()
+
+	// grep exits 1 when it counts no lines
+	out, err := harness.InContainer(t, "sh", "-c", `grep -cE '(ERROR|FATAL) command_socket\.go' "$MM_LOGFILE"`)
+	n, perr := strconv.Atoi(strings.TrimSpace(out))
+	if perr != nil {
+		t.Fatalf("count command socket errors in the minimega log: %v: %s", err, out)
+	}
+	return n
+}
+
+// pipeClientCLI runs a shell script in the minimega container that uses
+// `minimega -pipe`, and returns what it printed. The script fails if it has
+// not exited after a minute, for example because a client waits for minimega
+// to end its session.
+func pipeClientCLI(t *testing.T, script string) string {
+	t.Helper()
+
+	out, err := harness.InContainer(t, "timeout", "60", "sh", "-c", script)
+	if err != nil {
+		t.Fatalf("`%v` failed: %v\n%s", script, err, out)
+	}
+	return out
+}
+
+func testPipes(t *testing.T) {
+	ns := harness.Namespace
+	errorsBefore := commandSocketErrors(t)
+
+	// echo hello | minimega -pipe foo: the client must exit 0, without
+	// minimega logging an error for its connection, and its line must be in
+	// the pipe when it exits (sandia-minimega/minimega#905).
+	t.Run("WriteAndExit", func(t *testing.T) {
+		pipe := pipeName("write")
+
+		// the client is a reader of the pipe too, but it doesn't get its own
+		// lines back, so it prints nothing
+		out := pipeClientCLI(t, fmt.Sprintf(
+			`for i in $(seq 1 50); do echo "hello $i" | minimega -pipe %v//%v || exit 1; done`, ns, pipe))
+		if out != "" {
+			t.Errorf("minimega -pipe printed %q, want nothing", out)
+		}
+
+		// no waiting here: the last client has exited
+		info := harness.PipeInfo(t, pipe)
+		if info["count"] != "50" || info["previous"] != "hello 50" {
+			t.Errorf("pipe has count %q and previous %q, want 50 and hello 50", info["count"], info["previous"])
+		}
+		if info["readers"] != "0" || info["writers"] != "0" {
+			t.Errorf("pipe has %v readers and %v writers after its clients exited, want none", info["readers"], info["writers"])
+		}
+	})
+
+	// one reader, written to from the CLI, from minimega -pipe, and from a
+	// second client over the socket
+	t.Run("ReadersAndWriters", func(t *testing.T) {
+		pipe := pipeName("rw")
+
+		a := attachPipe(t, pipe)
+		if info := harness.PipeInfo(t, pipe); info["mode"] != "all" || info["writers"] != "1" {
+			t.Errorf("pipe has mode %q and %v writers, want all and 1", info["mode"], info["writers"])
+		}
+
+		harness.MustRun(t, fmt.Sprintf("pipe %v %q", pipe, "from the cli"))
+		expectLines(t, a, "from the cli\n")
+
+		pipeClientCLI(t, fmt.Sprintf(`echo "from minimega -pipe" | minimega -pipe %v//%v`, ns, pipe))
+		expectLines(t, a, "from the cli\n", "from minimega -pipe\n")
+
+		b := attachPipe(t, pipe)
+		if err := a.Write("from a"); err != nil {
+			t.Fatal(err)
+		}
+		expectLines(t, b, "from a\n")
+
+		if err := b.Write("from b"); err != nil {
+			t.Fatal(err)
+		}
+		expectLines(t, a, "from the cli\n", "from minimega -pipe\n", "from b\n")
+
+		// b's session ends once its line is in the pipe. Each client read
+		// the other's line, and not its own.
+		closePipe(t, b)
+		if got, want := b.Lines(), []string{"from a\n"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("b read %q, want %q", got, want)
+		}
+
+		closePipe(t, a)
+		if got, want := a.Lines(), []string{"from the cli\n", "from minimega -pipe\n", "from b\n"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("a read %q, want %q", got, want)
+		}
+		if info := harness.PipeInfo(t, pipe); info["readers"] != "0" || info["writers"] != "0" || info["count"] != "4" {
+			t.Errorf("pipe has %v readers, %v writers and count %v, want 0, 0 and 4", info["readers"], info["writers"], info["count"])
+		}
+
+		// a pipe without writers can be deleted
+		harness.MustRun(t, "clear pipe "+pipe)
+		if info := harness.PipeInfo(t, pipe); info != nil {
+			t.Errorf("pipe still listed after clear: %v", info)
+		}
+	})
+
+	t.Run("RoundRobin", func(t *testing.T) {
+		pipe := pipeName("rr")
+
+		a := attachPipe(t, pipe)
+		b := attachPipe(t, pipe)
+
+		harness.MustRun(t, fmt.Sprintf("pipe %v mode round-robin", pipe))
+		if info := harness.PipeInfo(t, pipe); info["mode"] != "round-robin" {
+			t.Errorf("mode = %q, want round-robin", info["mode"])
+		}
+
+		// each message goes to one reader, and the readers take turns. The
+		// plumber schedules concurrent writes in any order, so wait for each.
+		var messages, turns []string
+		for i := 0; i < 6; i++ {
+			na := len(a.Lines())
+			harness.MustRun(t, fmt.Sprintf("pipe %v message-%d", pipe, i))
+			messages = append(messages, fmt.Sprintf("message-%d\n", i))
+
+			harness.Eventually(t, time.Minute, 200*time.Millisecond, func() error {
+				if n := len(a.Lines()) + len(b.Lines()); n != len(messages) {
+					return fmt.Errorf("readers got %d messages, want %d", n, len(messages))
+				}
+				return nil
+			})
+			if len(a.Lines()) > na {
+				turns = append(turns, "a")
+			} else {
+				turns = append(turns, "b")
+			}
+		}
+		if got := strings.Join(turns, ""); got != "ababab" && got != "bababa" {
+			t.Errorf("readers got the messages in the order %v, want them to take turns", got)
+		}
+		got := append(a.Lines(), b.Lines()...)
+		sort.Strings(got)
+		if !reflect.DeepEqual(got, messages) {
+			t.Errorf("readers got %q, want each of %q once", got, messages)
+		}
+
+		// what a client writes itself goes to one of the other readers,
+		// never back to the client
+		aSeen, bSeen := a.Lines(), b.Lines()
+		if err := a.Write("from-a-0", "from-a-1", "from-a-2", "from-a-3"); err != nil {
+			t.Fatal(err)
+		}
+		bWant := append(bSeen, "from-a-0\n", "from-a-1\n", "from-a-2\n", "from-a-3\n")
+		expectLines(t, b, bWant...)
+		// once its session has ended, a has read all that minimega sent it
+		closePipe(t, a)
+		if got := a.Lines(); !reflect.DeepEqual(got, aSeen) {
+			t.Errorf("a read %q after its own writes, want %q", got, aSeen)
+		}
+		// and b has read each of a's lines once, and nothing more
+		closePipe(t, b)
+		if got := b.Lines(); !reflect.DeepEqual(got, bWant) {
+			t.Errorf("b read %q after a's writes, want %q", got, bWant)
+		}
+
+		harness.MustRun(t, fmt.Sprintf("clear pipe %v mode", pipe))
+		if info := harness.PipeInfo(t, pipe); info["mode"] != "all" {
+			t.Errorf("mode = %q after clear, want all", info["mode"])
+		}
+	})
+
+	t.Run("Via", func(t *testing.T) {
+		pipe := pipeName("via")
+
+		a := attachPipe(t, pipe)
+		defer closePipe(t, a)
+
+		harness.MustRun(t, fmt.Sprintf("pipe %v via tr a-z A-Z", pipe))
+		if info := harness.PipeInfo(t, pipe); info["via"] != "tr a-z A-Z" {
+			t.Errorf("via = %q", info["via"])
+		}
+
+		harness.MustRun(t, fmt.Sprintf("pipe %v hello", pipe))
+		expectLines(t, a, "HELLO\n")
+
+		harness.MustRun(t, fmt.Sprintf("clear pipe %v via", pipe))
+		harness.MustRun(t, fmt.Sprintf("pipe %v hello", pipe))
+		expectLines(t, a, "HELLO\n", "hello\n")
+	})
+
+	// plumb in "sed -u s/foo/moo/" out, as in the plumb help
+	t.Run("Pipeline", func(t *testing.T) {
+		in, out := pipeName("in"), pipeName("out")
+		pipeline := fmt.Sprintf("%v//%v sed -u s/foo/moo/ %v//%v", ns, in, ns, out)
+
+		listed := func() bool {
+			for _, r := range harness.MustTable(t, "plumb") {
+				if r["pipeline"] == pipeline {
+					return true
+				}
+			}
+			return false
+		}
+
+		harness.MustRun(t, fmt.Sprintf(`plumb %v "sed -u s/foo/moo/" %v`, in, out))
+		if !listed() {
+			t.Fatalf("pipeline %q not listed", pipeline)
+		}
+
+		// the pipeline is listed before it writes to the last pipe, and
+		// attachPipe counts the writers that are there before the client
+		harness.Eventually(t, time.Minute, 200*time.Millisecond, func() error {
+			if info := harness.PipeInfo(t, out); info["writers"] != "1" {
+				return fmt.Errorf("pipe %v has %q writers, want the pipeline", out, info["writers"])
+			}
+			return nil
+		})
+
+		a := attachPipe(t, out)
+		defer closePipe(t, a)
+
+		// the pipeline reads the first pipe once it has started
+		harness.Eventually(t, time.Minute, 200*time.Millisecond, func() error {
+			if info := harness.PipeInfo(t, in); info["readers"] != "1" {
+				return fmt.Errorf("pipe %v has %q readers, want 1", in, info["readers"])
+			}
+			return nil
+		})
+
+		harness.MustRun(t, fmt.Sprintf("pipe %v %q", in, "the cow says foo"))
+		expectLines(t, a, "the cow says moo\n")
+
+		// Closing the first pipe shuts the pipeline down. The pipe can be
+		// deleted once the writer of the message above is gone.
+		harness.Eventually(t, time.Minute, 200*time.Millisecond, func() error {
+			_, err := harness.Run("clear pipe " + in)
+			return err
+		})
+		harness.Eventually(t, time.Minute, 200*time.Millisecond, func() error {
+			if listed() {
+				return fmt.Errorf("pipeline %q still listed", pipeline)
+			}
+			return nil
+		})
+
+		// sed is gone, also as a zombie, and nothing more was written
+		// downstream. grep lists the processes named sed, and fails when
+		// there are none.
+		if out, _ := harness.InContainer(t, "sh", "-c", "grep -lx sed /proc/[0-9]*/comm 2>/dev/null"); strings.TrimSpace(out) != "" {
+			t.Errorf("sed left behind by the pipeline: %s", out)
+		}
+		harness.Eventually(t, time.Minute, 200*time.Millisecond, func() error {
+			if info := harness.PipeInfo(t, out); info["writers"] != "1" {
+				return fmt.Errorf("pipe %v has %q writers, want only the client", out, info["writers"])
+			}
+			return nil
+		})
+		if info := harness.PipeInfo(t, out); info["count"] != "1" {
+			t.Errorf("%v messages written to %v, want 1", info["count"], out)
+		}
+		expectLines(t, a, "the cow says moo\n")
+	})
+
+	if got := commandSocketErrors(t); got != errorsBefore {
+		out, _ := harness.InContainer(t, "sh", "-c", `grep -E '(ERROR|FATAL) command_socket\.go' "$MM_LOGFILE" | tail -20`)
+		t.Errorf("minimega logged %d command socket errors while pipes were used:\n%s", got-errorsBefore, out)
+	}
+}
+
+// testCCPipes uses pipes from guests: miniccc -pipe, and the standard streams
+// of processes that miniccc starts.
+func testCCPipes(t *testing.T) {
+	const vm = "host-b3"
+
+	// what miniccc has logged as errors in the guest. Unlike grep, sed exits 0
+	// when no line matches, and fails when it cannot read the log.
+	guestErrors := func() string {
+		return harness.CCOK(t, vm, "sed -n /ERROR/p /var/log/miniccc.log")
+	}
+	errorsBefore := guestErrors()
+
+	// guest to host: echo ... | miniccc -pipe, one client after the other
+	up := pipeName("up")
+	a := attachPipe(t, up)
+	defer closePipe(t, a)
+
+	// timeout stops a client that does not exit, so it cannot hold up later
+	// commands to the guest
+	var writes, want []string
+	for i := 1; i <= 5; i++ {
+		writes = append(writes, fmt.Sprintf("echo guest-%d | timeout 10 miniccc -pipe %v", i, up))
+		want = append(want, fmt.Sprintf("guest-%d\n", i))
+	}
+	harness.CCOK(t, vm, strings.Join(writes, " && "))
+	expectLines(t, a, want...)
+
+	// guest to host: the standard output of a command
+	harness.CCRun(t, "name="+vm, fmt.Sprintf("exec stdout=%v echo from-cc-exec", up), 1, time.Minute)
+	expectLines(t, a, append(want, "from-cc-exec\n")...)
+
+	// host to guest: a miniccc -pipe that keeps reading while its input is
+	// open. Its input ends, and so does the client, when the hold file is gone.
+	down := pipeName("down")
+	hold := fmt.Sprintf("/tmp/%v.hold", down)
+	status := fmt.Sprintf("/tmp/%v.status", down)
+	harness.CCOK(t, vm, "touch "+hold+" "+status)
+	defer harness.CCOK(t, vm, "rm -f "+hold)
+	harness.CCRun(t, "name="+vm, fmt.Sprintf("background sh -c %q",
+		fmt.Sprintf("while [ -e %v ]; do sleep 1; done | { miniccc -pipe %v > /tmp/%v.out && echo exited > %v || echo failed > %v; }",
+			hold, down, down, status, status)), 1, time.Minute)
+
+	harness.Eventually(t, time.Minute, time.Second, func() error {
+		if info := harness.PipeInfo(t, down); info["readers"] != "1" {
+			return fmt.Errorf("pipe %v has %q readers, want the guest", down, info["readers"])
+		}
+		return nil
+	})
+
+	// miniccc logs a command that fails as an error, so look at the file with
+	// a command that doesn't fail while the line is on its way
+	harness.MustRun(t, fmt.Sprintf("pipe %v from-the-host", down))
+	harness.Eventually(t, time.Minute, 3*time.Second, func() error {
+		if out := harness.CCOK(t, vm, fmt.Sprintf("cat /tmp/%v.out", down)); out != "from-the-host\n" {
+			return fmt.Errorf("guest read %q from pipe %v, want the line from the host", out, down)
+		}
+		return nil
+	})
+
+	// the client writes its status when it exits, so it must have none yet
+	if s := harness.CCOK(t, vm, "cat "+status); s != "" {
+		t.Errorf("miniccc -pipe %v: status %q while its input is open, want it to still run", down, s)
+	}
+
+	// the client exits 0 once its input ends
+	harness.CCOK(t, vm, "rm -f "+hold)
+	var exited string
+	harness.Eventually(t, time.Minute, 3*time.Second, func() error {
+		if exited = harness.CCOK(t, vm, "cat "+status); exited == "" {
+			return fmt.Errorf("miniccc -pipe %v still runs after its input ended", down)
+		}
+		return nil
+	})
+	if exited != "exited\n" {
+		t.Errorf("miniccc -pipe %v: status %q after its input ended, want %q", down, exited, "exited\n")
+	}
+
+	if got := guestErrors(); got != errorsBefore {
+		t.Errorf("miniccc logged errors in the guest while pipes were used:\nbefore:\n%s\nafter:\n%s", errorsBefore, got)
+	}
+}
+
 // --- guest view of VM configuration ----------------------------------------
 
 func testGuestQemuAppend(t *testing.T) {
@@ -1104,6 +1601,106 @@ func testHostTap(t *testing.T) {
 	})
 }
 
+// hostTaps returns the host taps listed in the test namespace, by name.
+func hostTaps(t *testing.T) map[string]harness.Row {
+	t.Helper()
+	taps := map[string]harness.Row{}
+	for _, r := range harness.MustTable(t, "tap") {
+		taps[r["tap"]] = r
+	}
+	return taps
+}
+
+// ovsPorts returns the ports on mega_bridge.
+func ovsPorts(t *testing.T) []string {
+	t.Helper()
+	out, err := harness.InContainer(t, "ovs-vsctl", "list-ports", "mega_bridge")
+	if err != nil {
+		t.Fatalf("ovs-vsctl: %v: %s", err, out)
+	}
+	return strings.Fields(out)
+}
+
+// testHostTapCreate creates host taps back to back, as in
+// sandia-minimega/minimega#1270, and checks that a tap whose address cannot
+// be set is reported and removed rather than silently deleted.
+func testHostTapCreate(t *testing.T) {
+	taps := []struct{ name, vlan, ip string }{
+		{"live-tap-a", "tap-a", "192.0.2.1/24"},
+		{"live-tap-b", "tap-b", "198.51.100.1/24"},
+	}
+	defer func() {
+		for _, tap := range taps {
+			harness.Run("tap delete " + tap.name)
+		}
+	}()
+
+	for _, tap := range taps {
+		got := harness.MustText(t, fmt.Sprintf("tap create %v ip %v %v", tap.vlan, tap.ip, tap.name))
+		if got != tap.name {
+			t.Errorf("tap create returned %q, want %q", got, tap.name)
+		}
+	}
+
+	listed := hostTaps(t)
+	ports := ovsPorts(t)
+	for _, tap := range taps {
+		if r, ok := listed[tap.name]; !ok || !strings.HasPrefix(r["vlan"], tap.vlan+" ") {
+			t.Errorf("tap %v on VLAN %v not listed: %v", tap.name, tap.vlan, listed)
+		}
+		if !slices.Contains(ports, tap.name) {
+			t.Errorf("tap %v is not a port on mega_bridge: %v", tap.name, ports)
+		}
+		out, err := harness.InContainer(t, "ip", "-o", "-4", "addr", "show", "dev", tap.name)
+		if err != nil || !strings.Contains(out, tap.ip) {
+			t.Errorf("tap %v does not have address %v: %v: %s", tap.name, tap.ip, err, out)
+		}
+	}
+
+	// an address that cannot be set fails the command and leaves no tap behind
+	if _, err := harness.Run("tap create tap-a ip not-an-address live-tap-bad"); err == nil {
+		t.Errorf("tap create with an invalid address reported success")
+	} else if !strings.Contains(err.Error(), "ip error") {
+		t.Errorf("tap create with an invalid address: unexpected error: %v", err)
+	}
+	if _, ok := hostTaps(t)["live-tap-bad"]; ok {
+		t.Errorf("tap live-tap-bad listed after it failed to create")
+	}
+	harness.Eventually(t, 30*time.Second, time.Second, func() error {
+		if slices.Contains(ovsPorts(t), "live-tap-bad") {
+			return fmt.Errorf("port live-tap-bad still on mega_bridge")
+		}
+		return nil
+	})
+
+	// the name is taken until the tap is deleted
+	if _, err := harness.Run("tap create tap-a name " + taps[0].name); err == nil {
+		t.Errorf("creating tap %v twice reported success", taps[0].name)
+	}
+
+	for _, tap := range taps {
+		harness.MustRun(t, "tap delete "+tap.name)
+	}
+	listed = hostTaps(t)
+	for _, tap := range taps {
+		if _, ok := listed[tap.name]; ok {
+			t.Errorf("tap %v listed after delete", tap.name)
+		}
+	}
+	harness.Eventually(t, 30*time.Second, time.Second, func() error {
+		ports := ovsPorts(t)
+		for _, tap := range taps {
+			if slices.Contains(ports, tap.name) {
+				return fmt.Errorf("port %v still on mega_bridge", tap.name)
+			}
+		}
+		return nil
+	})
+	if _, ok := hostTaps(t)["live-mgmt"]; !ok {
+		t.Errorf("tap live-mgmt gone after deleting other taps")
+	}
+}
+
 var rttRe = regexp.MustCompile(`= [\d.]+/([\d.]+)/`)
 
 func avgRTT(t *testing.T, from, to string) float64 {
@@ -1147,6 +1744,25 @@ func testQoS(t *testing.T) {
 	harness.MustRun(t, "clear qos host-a2 all")
 	if q := harness.VMInfo(t)["host-a2"]["qos"]; strings.Contains(q, "loss") {
 		t.Errorf("qos still set after clear: %q", q)
+	}
+
+	// a rate and a delay together use one netem qdisc
+	harness.MustRun(t, "qos add host-a2 0 rate 10 mbit")
+	harness.MustRun(t, "qos add host-a2 0 delay 250ms")
+	info := harness.VMInfo(t)["host-a2"]
+	if q := info["qos"]; !strings.Contains(q, "rate 10mbit") || !strings.Contains(q, "delay 250ms") {
+		t.Errorf("vm info qos with rate and delay = %q", q)
+	}
+	if rtt := avgRTT(t, "host-a4", target); rtt < 240 {
+		t.Errorf("rtt with 10mbit rate and 250ms delay = %.1fms", rtt)
+	}
+	taps := harness.List(info["tap"])
+	if len(taps) == 0 {
+		t.Fatalf("host-a2 has no taps: %q", info["tap"])
+	}
+	tc, err := harness.InContainer(t, "tc", "qdisc", "show", "dev", taps[0])
+	if err != nil || strings.Count(tc, "netem") != 1 || !strings.Contains(tc, "rate 10Mbit") || strings.Contains(tc, "tbf") {
+		t.Errorf("tc qdisc show dev %v: %v: %q", taps[0], err, tc)
 	}
 }
 
@@ -1212,6 +1828,16 @@ func testQMP(t *testing.T) {
 	out = harness.MustText(t, `vm qmp host-c3 '{ "execute": "query-name" }'`)
 	if !strings.Contains(out, "return") {
 		t.Errorf("query-name: %s", out)
+	}
+}
+
+func testHMP(t *testing.T) {
+	out := harness.MustText(t, `vm hmp host-a1 "info status"`)
+	if !strings.Contains(out, "running") {
+		t.Errorf("info status: %s", out)
+	}
+	if strings.Contains(out, "\r") {
+		t.Errorf("info status output has a carriage return: %q", out)
 	}
 }
 
@@ -1283,6 +1909,12 @@ func testHotplug(t *testing.T) {
 
 func testSave(t *testing.T) {
 	harness.MustRun(t, "vm save host-c2 live/saved-c2")
+	// the save pauses host-c2; resume it on failure too, because SaveRestore uses it
+	t.Cleanup(func() {
+		if s := harness.VMInfo(t)["host-c2"]["state"]; s != "RUNNING" {
+			logRun(t, "vm start host-c2")
+		}
+	})
 	// poll quickly so the listing also sees the setup states QEMU reports before RAM progress
 	seen := map[string]bool{}
 	harness.Eventually(t, 3*time.Minute, 200*time.Millisecond, func() error {
@@ -1477,6 +2109,217 @@ func testKillFlushRelaunch(t *testing.T) {
 	}
 }
 
+// testVNCFixedPort checks "vm config vnc-port": the shim listens on the
+// configured port, conflicting launches (Android, other namespaces) are
+// refused, and a restart rebinds it.
+func testVNCFixedPort(t *testing.T) {
+	banner := func() error {
+		out, err := harness.InContainer(t, "bash", "-c",
+			"exec 3<>/dev/tcp/127.0.0.1/"+d3VNCPort+" && timeout 5 head -c 12 <&3")
+		if err != nil || !strings.HasPrefix(out, "RFB ") {
+			return fmt.Errorf("no RFB banner on port %v: %q %v", d3VNCPort, out, err)
+		}
+		return nil
+	}
+
+	if got := harness.VMInfo(t)["host-d3"]["vnc_port"]; got != d3VNCPort {
+		t.Fatalf("host-d3 vnc_port = %q, want %v", got, d3VNCPort)
+	}
+	harness.Eventually(t, 30*time.Second, 2*time.Second, banner)
+
+	defer harness.MustRun(t, "clear vm config")
+	harness.MustRun(t, "vm config restore live-base")
+	harness.MustRun(t, "vm config vnc-port "+d3VNCPort)
+	if got := harness.MustText(t, "vm config vnc-port"); got != d3VNCPort {
+		t.Errorf("vm config vnc-port = %q, want %v", got, d3VNCPort)
+	}
+
+	// a range cannot share one port
+	if _, err := harness.Raw("namespace " + harness.Namespace + " vm launch kvm vnc-dup[1-2]"); err == nil || !strings.Contains(err.Error(), "VNC port") {
+		t.Errorf("range launch with vnc-port: err = %v, want a VNC port error", err)
+	}
+
+	// Android VMs have no VNC shim, so they refuse a fixed port up front
+	if _, err := harness.Raw("namespace " + harness.Namespace + " vm launch android vnc-droid"); err == nil || !strings.Contains(err.Error(), "android VMs do not support vnc-port") {
+		t.Errorf("android launch with vnc-port: err = %v, want an android error", err)
+	}
+
+	// a second VM with the same port is refused on this host, in this namespace
+	// or another; the scheduler only logs and counts launch errors
+	const otherNS = "live-vnc"
+	defer harness.Raw("clear namespace " + otherNS)
+	for _, ns := range []string{harness.Namespace, otherNS} {
+		run := func(cmd string) {
+			t.Helper()
+			if _, err := harness.Raw("namespace " + ns + " " + cmd); err != nil {
+				t.Fatalf("%v: %v", ns, err)
+			}
+		}
+		if ns == otherNS {
+			run("vm config kernel live/live.kernel")
+			run("vm config initrd live/live.initrd")
+			run("vm config memory 352")
+			run("vm config vnc-port " + d3VNCPort)
+		}
+		run("vm launch kvm vnc-dup")
+		if ns == harness.Namespace {
+			run("vm launch")
+		}
+
+		resps, err := harness.Raw("namespace " + ns + " ns schedule status")
+		if rows := harness.ToRows(resps); err != nil || len(rows) == 0 || rows[len(rows)-1]["failures"] != "1" {
+			t.Errorf("%v: duplicate vnc-port launch was not counted as a failure: %v %v", ns, rows, err)
+		}
+		resps, _ = harness.Raw("namespace " + ns + " vm info")
+		for _, r := range harness.ToRows(resps) {
+			if r["name"] == "vnc-dup" {
+				t.Errorf("%v: vnc-dup was created despite the port conflict", ns)
+			}
+		}
+	}
+	out, _ := harness.InContainer(t, "grep", "-c", "vnc port "+d3VNCPort+" already reserved by vm host-d3 in namespace "+harness.Namespace, "/var/log/minimega/minimega.log")
+	if n, _ := strconv.Atoi(strings.TrimSpace(out)); n < 2 {
+		t.Errorf("minimega log has %q reservation errors, want one per namespace", strings.TrimSpace(out))
+	}
+
+	// a restarted VM gets the same port back
+	harness.MustRun(t, "vm kill host-d3")
+	harness.Eventually(t, 30*time.Second, 2*time.Second, func() error {
+		if s := harness.VMInfo(t)["host-d3"]["state"]; s != "QUIT" {
+			return fmt.Errorf("state = %v", s)
+		}
+		return nil
+	})
+	harness.MustRun(t, "vm start host-d3")
+	harness.Eventually(t, 30*time.Second, 2*time.Second, func() error {
+		r := harness.VMInfo(t)["host-d3"]
+		if r["state"] != "RUNNING" || r["vnc_port"] != d3VNCPort {
+			return fmt.Errorf("state = %v vnc_port = %v", r["state"], r["vnc_port"])
+		}
+		return nil
+	})
+	harness.Eventually(t, 30*time.Second, 2*time.Second, banner)
+}
+
+// launched fails the test when a VM that "vm launch" took from the queue is
+// missing or in the ERROR state. The scheduler logs launch errors and does not
+// return them to the caller.
+func launched(t *testing.T, vm string) {
+	t.Helper()
+	r, ok := harness.VMInfo(t)[vm]
+	if !ok {
+		t.Fatalf("%v not launched from the queue (ns queue: %q)", vm, harness.MustText(t, "ns queue"))
+	}
+	if r["state"] == "ERROR" {
+		t.Fatalf("%v launch failed: state ERROR, tags %v", vm, r["tags"])
+	}
+}
+
+// waitSaved waits until QEMU reports that the migration of "vm save" is
+// complete. It asks QMP, so this phase does not depend on the status list of
+// "vm save", which testSave checks.
+func waitSaved(t *testing.T, vm string) {
+	t.Helper()
+	harness.Eventually(t, 3*time.Minute, 3*time.Second, func() error {
+		out, err := harness.Text("vm qmp " + vm + ` '{ "execute": "query-migrate" }'`)
+		if err != nil {
+			return err
+		}
+		var r struct {
+			Return struct {
+				Status string `json:"status"`
+			} `json:"return"`
+		}
+		if i := strings.Index(out, "{"); i < 0 {
+			return fmt.Errorf("query-migrate: %q", out)
+		} else if err := json.Unmarshal([]byte(out[i:]), &r); err != nil {
+			return fmt.Errorf("query-migrate: %q: %v", out, err)
+		}
+		if r.Return.Status != "completed" {
+			return fmt.Errorf("migration status %q", r.Return.Status)
+		}
+		return nil
+	})
+}
+
+func testSaveRestore(t *testing.T) {
+	// host-c2 has an IDE disk, miniccc, and a static MAC; the Save phase
+	// already showed that it saves
+	const vm, name = "host-c2", "live/restore-c2"
+	// skip or fail now when there is no container, not after the VM is gone
+	if out, err := harness.InContainer(t, "true"); err != nil {
+		t.Fatalf("docker exec in the minimega container: %v\n%s", err, out)
+	}
+	state := harness.MMFiles + "/" + name + ".state"
+	disk := harness.MMFiles + "/" + name + ".hdd"
+	before := harness.VMInfo(t)[vm]
+
+	// clone needs a launched VM, so take the configuration now
+	harness.MustRun(t, "vm config clone "+vm)
+	defer harness.Run("clear vm config")
+	// a file in the guest tmpfs survives a restore but not a reboot
+	const markerFile = "/tmp/live-save-restore"
+	marker := fmt.Sprintf("restore-%d", time.Now().UnixNano())
+	harness.CCOK(t, vm, "echo "+marker+" > "+markerFile)
+	// a block on the IDE disk is only in the saved disk, not in the base image
+	harness.CCOK(t, vm, "echo "+marker+" | dd of=/dev/sda bs=512 count=1 2>/dev/null; sync")
+
+	harness.MustRun(t, "vm save "+vm+" "+name)
+	waitSaved(t, vm)
+	for _, f := range []string{state, disk} {
+		if fi, err := os.Stat(f); err != nil || fi.Size() == 0 {
+			t.Fatalf("saved file %v: %v", f, err)
+		}
+	}
+
+	harness.MustRun(t, "vm kill "+vm)
+	harness.Eventually(t, 30*time.Second, 2*time.Second, func() error {
+		if s := harness.VMInfo(t)[vm]["state"]; s != "QUIT" {
+			return fmt.Errorf("state = %v", s)
+		}
+		return nil
+	})
+	harness.MustRun(t, "vm flush")
+
+	// the saved disk must not depend on the flushed VM's instance directory
+	if out, err := harness.InContainer(t, "qemu-img", "info", "--backing-chain", disk); err != nil {
+		t.Fatalf("saved disk %v is not usable after vm flush: %v\n%s", disk, err, out)
+	}
+
+	// the same VM again: clone keeps the MAC and clears the UUID
+	for _, cmd := range []string{
+		"vm config uuid " + before["uuid"],
+		"vm config state " + state,
+		"vm config disks " + disk + ",ide,writeback",
+		"vm launch kvm " + vm,
+		"vm launch",
+	} {
+		harness.MustRun(t, cmd)
+	}
+	launched(t, vm)
+	harness.MustRun(t, "vm start "+vm)
+
+	harness.Eventually(t, 3*time.Minute, 5*time.Second, func() error {
+		r := harness.VMInfo(t)[vm]
+		if r["state"] != "RUNNING" || r["cc_active"] != "true" {
+			return fmt.Errorf("%v state=%v cc=%v", vm, r["state"], r["cc_active"])
+		}
+		return nil
+	})
+	after := harness.VMInfo(t)[vm]
+	if after["uuid"] != before["uuid"] || after["mac"] != before["mac"] {
+		t.Errorf("restored %v uuid/mac = %v/%v, want %v/%v", vm, after["uuid"], after["mac"], before["uuid"], before["mac"])
+	}
+	// drop the page cache so the read comes from the restored disk, not RAM
+	if out := harness.CCOK(t, vm, "echo 3 > /proc/sys/vm/drop_caches; dd if=/dev/sda bs=512 count=1 2>/dev/null"); !strings.Contains(out, marker) {
+		t.Errorf("restored %v does not read its write from the saved disk %v", vm, disk)
+	}
+	// a missing file means that the guest rebooted
+	if out := harness.CCOK(t, vm, "cat "+markerFile); strings.TrimSpace(out) != marker {
+		t.Errorf("%v %v after restore = %q, want %q", vm, markerFile, out, marker)
+	}
+}
+
 // --- tools -------------------------------------------------------------------
 
 // testPasswordify boots a VM from a passwordified copy of the guest initrd and
@@ -1554,6 +2397,216 @@ echo %v | passwordify -keys passwordify.keys live-ssh.initrd live-pw.initrd`, di
 	if mode := strings.TrimSpace(harness.CCOK(t, "host-pw", "stat -c %a /")); mode != "755" {
 		t.Errorf("/ has mode %v, want 755", mode)
 	}
+}
+
+// --- optimizations -----------------------------------------------------------
+
+const (
+	hugeVM        = "huge-a"
+	hugeOddVM     = "huge-odd"
+	hugeMemory    = 384 // MB, a multiple of 2 MiB that boots the live guest
+	hugeOddMemory = 257 // MB, not a multiple of 2 MiB
+	hugePageSize  = 2 << 20
+	hugeMount     = "/mnt/live-hugepages"
+)
+
+// testHugepages launches a VM backed by hugepages through "optimize
+// hugepages", then checks that minimega rejects a VM whose memory is not a
+// multiple of the hugepage size. LIVE_HUGEPAGES is the number of 2 MiB
+// hugepages that the host reserved for the phase.
+func testHugepages(t *testing.T) {
+	env := os.Getenv("LIVE_HUGEPAGES")
+	reserved, err := strconv.Atoi(env)
+	if env != "" && err != nil {
+		t.Fatalf("LIVE_HUGEPAGES=%q is not a number", env)
+	}
+	if reserved <= 0 {
+		t.Skip("LIVE_HUGEPAGES is not set: reserve 2 MiB hugepages on the host (/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages) and set LIVE_HUGEPAGES to their number")
+	}
+	need := hugeMemory * (1 << 20) / hugePageSize
+	if reserved < need {
+		t.Fatalf("LIVE_HUGEPAGES=%d, but a %d MB VM needs %d hugepages of 2 MiB", reserved, hugeMemory, need)
+	}
+
+	path := hugetlbfsMount(t)
+	t.Logf("hugetlbfs mount in the container: %v", path)
+
+	before := hugePages(t)
+	if avail := before["HugePages_Free"] - before["HugePages_Rsvd"]; avail < need {
+		t.Fatalf("host has %d available hugepages, want >= %d: %v", avail, need, before)
+	}
+
+	done := false
+	t.Cleanup(func() {
+		if !done {
+			harness.Run("ns flush")
+			harness.Run("vm kill " + hugeVM)
+			harness.Run("vm flush " + hugeVM + "," + hugeOddVM)
+			harness.Run("clear optimize hugepages")
+			harness.Run("clear vm config")
+		}
+	})
+
+	harness.MustRun(t, "optimize hugepages "+path)
+	if got := strings.TrimSpace(harness.MustText(t, "optimize hugepages")); got != path {
+		t.Errorf("optimize hugepages = %q, want %q", got, path)
+	}
+
+	// live-base holds the kernel, the initrd, and the run.sh overrides. The VM
+	// has no NIC and no cc backchannel, so it does not change the cc clients.
+	harness.MustRun(t, "vm config restore live-base")
+	harness.MustRun(t, "vm config backchannel false")
+	harness.MustRun(t, "vm config tags role hugepages")
+	harness.MustRun(t, fmt.Sprintf("vm config memory %d", hugeMemory))
+	harness.MustRun(t, "vm config append live.role=host live.dhcp=0 live.hostname="+hugeVM)
+	harness.MustRun(t, "vm launch kvm "+hugeVM)
+	harness.MustRun(t, "vm launch")
+	harness.MustRun(t, "vm start "+hugeVM)
+
+	var pid string
+	harness.Eventually(t, time.Minute, 2*time.Second, func() error {
+		r, ok := harness.VMInfo(t)[hugeVM]
+		if !ok {
+			return fmt.Errorf("%v not listed", hugeVM)
+		}
+		if r["state"] != "RUNNING" {
+			return fmt.Errorf("%v: state %v (tags: %v)", hugeVM, r["state"], r["tags"])
+		}
+		pid = r["pid"]
+		return nil
+	})
+
+	out, err := harness.InContainer(t, "cat", "/proc/"+pid+"/cmdline")
+	if err != nil {
+		t.Fatalf("QEMU command line of %v (pid %v): %v: %s", hugeVM, pid, err, out)
+	}
+	if args := strings.Split(strings.TrimRight(out, "\x00"), "\x00"); !hasMemPath(args, path) {
+		t.Errorf("QEMU command line of %v has no -mem-path %v: %q", hugeVM, path, args)
+	}
+
+	harness.Eventually(t, 30*time.Second, 2*time.Second, func() error {
+		now := hugePages(t)
+		if now["HugePages_Free"] < before["HugePages_Free"] || now["HugePages_Rsvd"] > before["HugePages_Rsvd"] {
+			return nil
+		}
+		return fmt.Errorf("%v uses no hugepages: before %v, now %v", hugeVM, before, now)
+	})
+
+	// The scheduler logs launch errors, so the error is in the tags of the VM.
+	harness.MustRun(t, fmt.Sprintf("vm config memory %d", hugeOddMemory))
+	harness.MustRun(t, "vm config append live.role=host live.dhcp=0 live.hostname="+hugeOddVM)
+	harness.MustRun(t, "vm launch kvm "+hugeOddVM)
+	want := fmt.Sprintf("vm memory %d MB is not a multiple of the 2 MiB hugepage size of %v", hugeOddMemory, path)
+	if _, err := harness.Run("vm launch"); err != nil && !strings.Contains(err.Error(), want) {
+		t.Errorf("vm launch %v: %v, want an error that contains %q", hugeOddVM, err, want)
+	}
+	harness.Eventually(t, 30*time.Second, 2*time.Second, func() error {
+		r, ok := harness.VMInfo(t)[hugeOddVM]
+		if !ok {
+			return fmt.Errorf("%v not listed", hugeOddVM)
+		}
+		if r["state"] != "ERROR" || !strings.Contains(r["tags"], want) {
+			return fmt.Errorf("%v: state %v, tags %v; want ERROR with %q", hugeOddVM, r["state"], r["tags"], want)
+		}
+		return nil
+	})
+
+	harness.MustRun(t, "vm kill "+hugeVM)
+	harness.Eventually(t, 30*time.Second, 2*time.Second, func() error {
+		if s := harness.VMInfo(t)[hugeVM]["state"]; s != "QUIT" {
+			return fmt.Errorf("%v: state %v", hugeVM, s)
+		}
+		return nil
+	})
+	harness.MustRun(t, "vm flush "+hugeVM+","+hugeOddVM)
+	harness.MustRun(t, "clear optimize hugepages")
+	harness.MustRun(t, "clear vm config")
+	done = true
+
+	vms := harness.VMInfo(t)
+	for _, name := range []string{hugeVM, hugeOddVM} {
+		if _, ok := vms[name]; ok {
+			t.Errorf("%v still present after flush", name)
+		}
+	}
+	if got := strings.TrimSpace(harness.MustText(t, "optimize hugepages")); got != "" {
+		t.Errorf("optimize hugepages = %q after clear", got)
+	}
+}
+
+// hugetlbfsMount returns a hugetlbfs mount with 2 MiB pages in the container.
+// It uses the host /dev/hugepages, which the /dev bind mount of run.sh can
+// show, or it mounts one that it removes at the end of the test.
+func hugetlbfsMount(t *testing.T) string {
+	t.Helper()
+	if hugetlbfsPageSize(t, "/dev/hugepages") == hugePageSize {
+		return "/dev/hugepages"
+	}
+
+	out, err := harness.InContainer(t, "sh", "-c", "mkdir -p "+hugeMount+" && mount -t hugetlbfs -o pagesize=2M none "+hugeMount)
+	if err != nil {
+		t.Fatalf("no hugetlbfs mount: /dev/hugepages in the container is not hugetlbfs with 2 MiB pages, and the mount failed: %v: %s", err, out)
+	}
+	t.Cleanup(func() {
+		out, err := harness.InContainer(t, "sh", "-c", "umount "+hugeMount+" && rmdir "+hugeMount)
+		switch {
+		case err == nil:
+		case t.Failed():
+			// a VM of the failed test can still use the mount
+			t.Logf("remove %v: %v: %s", hugeMount, err, out)
+		default:
+			t.Errorf("remove %v: %v: %s", hugeMount, err, out)
+		}
+	})
+
+	if size := hugetlbfsPageSize(t, hugeMount); size != hugePageSize {
+		t.Fatalf("%v in the container has page size %d, want %d", hugeMount, size, hugePageSize)
+	}
+	return hugeMount
+}
+
+// hugetlbfsPageSize returns the hugepage size of the hugetlbfs at path in the
+// container, or 0 when path is not on hugetlbfs.
+func hugetlbfsPageSize(t *testing.T, path string) int {
+	t.Helper()
+	out, err := harness.InContainer(t, "stat", "-f", "-c", "%T %s", path)
+	f := strings.Fields(out)
+	if err != nil || len(f) != 2 || f[0] != "hugetlbfs" {
+		return 0
+	}
+	size, _ := strconv.Atoi(f[1])
+	return size
+}
+
+// hugePages returns the free and reserved counters of the 2 MiB hugepage pool
+// of the host, from /sys/kernel/mm/hugepages/hugepages-2048kB, under the
+// /proc/meminfo names HugePages_Free and HugePages_Rsvd. /proc/meminfo shows
+// only the pool of the default hugepage size, which can be other than 2 MiB.
+// The kernel is shared with the container.
+func hugePages(t *testing.T) map[string]int {
+	t.Helper()
+	const dir = "/sys/kernel/mm/hugepages/hugepages-2048kB/"
+	res := map[string]int{}
+	for key, file := range map[string]string{"HugePages_Free": "free_hugepages", "HugePages_Rsvd": "resv_hugepages"} {
+		b, err := os.ReadFile(dir + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res[key], err = strconv.Atoi(strings.TrimSpace(string(b))); err != nil {
+			t.Fatalf("%v%v: %v", dir, file, err)
+		}
+	}
+	return res
+}
+
+// hasMemPath reports whether args contain "-mem-path path".
+func hasMemPath(args []string, path string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "-mem-path" && args[i+1] == path {
+			return true
+		}
+	}
+	return false
 }
 
 // --- teardown ----------------------------------------------------------------
