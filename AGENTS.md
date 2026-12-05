@@ -1,8 +1,8 @@
 # AGENTS.md
 
-minimega is a Go platform that launches and manages KVM virtual machines,
-containers, and Android emulators on one host or a cluster. The module is
-`github.com/sandia-minimega/minimega/v2`.
+This repository holds minimega, a Go platform that launches and manages KVM
+virtual machines, containers, and Android emulators on one host or a cluster.
+The module is `github.com/sandia-minimega/minimega/v2`.
 
 ## Read first
 
