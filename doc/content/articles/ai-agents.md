@@ -26,7 +26,7 @@ gh skill install sandia-minimega/minimega minimega --agent claude-code --scope u
 ```
 
 `gh skill install --help` lists the agents. `gh skill update` updates the
-skill later.
+skill later, unless you installed it at a version.
 
 **Claude Code** (2.1.275 or later) installs the skill as a plugin:
 
@@ -49,31 +49,37 @@ directory of your agent, such as `~/.claude/skills/` for Claude Code.
 
 A skill describes the minimega of the commit it comes from, so a skill that
 is newer than your minimega can name a command that you don't have.
-`minimega -version` prints your release, such as `3.4.0`, and the commit.
-Releases from 3.3.0 on have the skill. Give the release or the commit to the
-GitHub CLI:
+`minimega -version` prints your release, such as `3.4.0`, then the commit
+and the build date. Releases from 3.3.0 on have the skill. Give the release
+or the commit to the GitHub CLI:
 
 ```bash
 gh skill install sandia-minimega/minimega minimega@3.4.0 --agent claude-code --scope user
 ```
 
-Without a version, the GitHub CLI installs the skill of the newest release.
-The other ways install the skill of the `master` branch. When the skill and
-`minimega -e help` disagree, the help is right.
+A skill that you install at a version stays at that version, so install it
+again after you update minimega. Without a version, the GitHub CLI installs
+the skill of the newest release. The other ways install the skill of the
+`master` branch. When the skill and `minimega -e help` disagree, the help is
+right.
 
 ## Give an agent safe access
 
 !!! warning
     minimega has no users, roles, or tokens, and it normally runs as root.
-    Whoever can open the socket in its base directory can run every command.
-    That includes `shell` and `background`, which run a program on the host
-    as the user of the daemon, and `mesh send`, which runs a command on the
-    other nodes. An agent that can run `minimega -e` is root on every node of
-    the mesh.
+    The file permissions of the base directory, and of the command socket
+    `minimega` in it, are the only access control: a program that can open
+    the socket can run every command. That includes `shell` and `background`,
+    which run a program on the host as the user of the daemon, and
+    `mesh send`, which runs a command on the other nodes. So an agent that
+    can run `minimega -e` on a daemon that runs as root has root on that host
+    and on every other node of the mesh.
 
 The mesh has no authentication either. A host that can reach the mesh port
 of a daemon (`-port`, 9000 by default) can connect to it and send it
-commands, so run minimega only on a network that you trust.
+commands, so run minimega only on a network that you trust. Keep the base
+directory closed to other users, and do not share it with a container that
+an agent runs in.
 
 Because of that, watch an agent that works with minimega, or approve each
 command that changes something. These habits make an agent safer and more
@@ -83,16 +89,23 @@ accurate. The skill teaches some of them, and you can ask for all of them:
   host, a VM, or the [Docker container](installing.md#docker-container), not
   on a cluster that runs the work of other people.
 * **A namespace of its own.** `minimega -e namespace agent vm info` runs one
-  command in the namespace `agent`, and `clear namespace agent` removes only
-  what the agent made there. A namespace prevents accidents. It does not stop
-  a command: any command can name another namespace.
-* **Commands that reach past the namespace.** Tell the agent to ask before
-  `quit`, `nuke`, `clear all`, `clear vlans all`, `shell`, `background`, and
-  `mesh send`. minimega has no dry run: `read <file> check` checks only the
+  command in the namespace `agent`, and `clear namespace agent` destroys that
+  namespace and kills only its VMs. A namespace prevents accidents. It does
+  not stop a command: any command can name another namespace.
+* **Commands to ask about first.** Tell the agent to ask before a command
+  that reaches past its namespace (`quit`, `nuke`, `clear all`,
+  `clear vlans all`, and `clear namespace` with another name or `all`), and
+  before one that runs a program on a host (`shell`, `background`, and
+  `mesh send`). minimega has no dry run: `read <file> check` checks only the
   syntax of a command file.
 * **Output to read.** A modifier before a command gives stable output, such
   as `.json true vm info` or `.columns name,state vm info`. An agent that
   reads the default table by position makes mistakes.
+* **miniweb, with a password file.** [miniweb](miniweb.md) is the web
+  interface of minimega. Its `-passwords` file limits each user to the paths
+  of one namespace or one VM, and `-namespace` limits the server to one
+  namespace. Without a password file, anyone who can reach its port gets all
+  that it serves. Leave out `-console`, which lets a user run any command.
 * **phēnix, when it manages minimega.** [phēnix](https://phenix.sceptre.dev/)
   has users and roles for its REST API, so an agent can get a token that
   allows only some experiments. See
