@@ -182,11 +182,11 @@ repo = "local"
 
 [[repos.hooks]]
 id = "check-agent-docs"
-name = "skill links to the articles, and AGENTS.md size"
+name = "skill links to the articles, AGENTS.md size, and the plugin skill list"
 entry = "python3 scripts/check-agent-docs.py"
 language = "system"
 pass_filenames = false
-files = '^(skills/.*\.md|doc/content/.*\.md|(.*/)?AGENTS\.md|scripts/check-agent-docs\.py)$'
+files = '^(skills/.*\.md|doc/content/.*\.md|(.*/)?AGENTS\.md|\.claude-plugin/.*|scripts/check-agent-docs\.py)$'
 priority = "lint"
 
 
