@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Check the agent files (skills/ and AGENTS.md) for what no other hook checks.
+
+1. Each article that the skill names, and each link from the skill to the
+   published documentation, has a page in doc/content/. An installed skill
+   cannot read this repository, so it names the published pages, and a
+   renamed page breaks the name with no error.
+2. The root AGENTS.md and each AGENTS.md below it stay, together, under the
+   size at which an agent stops reading instruction files.
+
+Usage: scripts/check-agent-docs.py  (from any directory; takes no arguments)
+"""
+
+import pathlib
+import re
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+DOCS_URL = "https://sandia-minimega.github.io/minimega/"
+DOCS_DIR = ROOT / "doc" / "content"
+# The build writes the command reference pages, so the checkout has no source
+# file for them.
+GENERATED = ("reference/minimega", "reference/minirouter")
+# Codex reads at most 32 KiB of AGENTS.md files, from the root to the working
+# directory (its project_doc_max_bytes default), and drops the rest.
+AGENTS_MAX_BYTES = 32 * 1024
+
+URL_RE = re.compile(re.escape(DOCS_URL) + r"[^\s)>\]\"'`]*")
+NAME_RE = re.compile(r"`([a-z0-9_-]+)`")
+
+
+def docs_page(path):
+    """Return the docs source file of a published path, or None."""
+    path = path.strip("/")
+    if not path:
+        candidates = [DOCS_DIR / "index.md"]
+    else:
+        candidates = [DOCS_DIR / f"{path}.md", DOCS_DIR / path / "index.md"]
+    return next((c for c in candidates if c.is_file()), None)
+
+
+def article_names(text):
+    """Return the names in the Article column of each table of a skill file."""
+    names = []
+    column = None
+    for line in text.splitlines():
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if not line.lstrip().startswith("|"):
+            column = None
+        elif "Article" in cells:
+            column = cells.index("Article")
+        elif column is not None and column < len(cells):
+            names += NAME_RE.findall(cells[column])
+    return names
+
+
+def check_skill_links():
+    problems = []
+    for source in sorted((ROOT / "skills").rglob("*.md")):
+        text = source.read_text(encoding="utf-8")
+        name = source.relative_to(ROOT)
+        for article in sorted(set(article_names(text))):
+            if docs_page(f"articles/{article}") is None:
+                problems.append(
+                    f"{name}: article `{article}`: "
+                    f"doc/content/articles/{article}.md does not exist"
+                )
+        for url in sorted(set(URL_RE.findall(text))):
+            url = url.rstrip(".,;:")
+            path = url[len(DOCS_URL):].partition("#")[0].strip("/")
+            if "<" in url or path in GENERATED:  # a pattern, or a built page
+                continue
+            if docs_page(path) is None:
+                problems.append(f"{name}: {url}: doc/content/ has no page for this URL")
+    return problems
+
+
+def check_agents_size():
+    tracked = subprocess.run(
+        ["git", "ls-files", "--", "AGENTS.md", "*/AGENTS.md"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    sizes = {
+        pathlib.PurePosixPath(name): (ROOT / name).stat().st_size for name in tracked
+    }
+    problems = []
+    for name in sorted(sizes):
+        # An agent that works in the directory of this file reads it and each
+        # AGENTS.md above it.
+        chain = [
+            other
+            for other in sizes
+            if other.parent == name.parent or other.parent in name.parent.parents
+        ]
+        total = sum(sizes[other] for other in chain)
+        if total > AGENTS_MAX_BYTES:
+            files = ", ".join(str(other) for other in sorted(chain))
+            problems.append(
+                f"{name}: {total} bytes with the AGENTS.md files above it "
+                f"({files}), over the {AGENTS_MAX_BYTES} bytes that an agent reads"
+            )
+    return problems
+
+
+def main():
+    problems = check_skill_links() + check_agents_size()
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
