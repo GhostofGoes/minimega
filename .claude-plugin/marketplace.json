@@ -9,10 +9,12 @@
   "plugins": [
     {
       "name": "minimega",
-      "source": "./",
+      "source": "./skills",
       "description": "Skill for minimega: start and operate minimega, launch VMs and containers, and debug networks, files, and command and control",
       "strict": false,
-      "skills": ["./skills/minimega"]
+      "skills": [
+        "./minimega"
+      ]
     }
   ]
 }
