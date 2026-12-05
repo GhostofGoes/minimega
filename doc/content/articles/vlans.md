@@ -126,12 +126,11 @@ command runs.
 
 ### clear vlans API
 
-The `clear vlans` API is used to delete aliases. When run with no arguments and
-a namespace is active, it will clear all the aliases for the namespace. When
-run with no arguments and no namespace is active, it will clear all state
-regarding VLAN aliases, including the blacklisted VLANs. When called with an
-argument, `clear vlans` will only clear aliases whose prefix matches the
-supplied argument:
+The `clear vlans` API is used to delete aliases. When run with no arguments, it
+will clear all the aliases for the active namespace. When run with `all`, it
+will clear all state regarding VLAN aliases across all namespaces, including
+the blacklisted VLANs. When called with another argument, `clear vlans` will
+only clear aliases whose prefix matches the supplied argument:
 
 ```text
 minimega[dev3]$ vlan
