@@ -137,6 +137,24 @@ exclude = '^doc/content/(presentations|releases|training/miniclass)/'
 priority = "lint"
 
 
+# Agent skills: the Agent Skills specification (https://agentskills.io):
+# directory layout, frontmatter, size limits, and the links between the files
+# of a skill
+[[repos]]
+repo = "https://github.com/agent-ecosystem/skill-validator"
+rev = "v1.8.0"
+
+[[repos.hooks]]
+id = "skill-validator"
+# skill-validator needs a later Go than this project builds with
+language_version = "1.25.5"
+# Only the structure checks: the other groups fetch each external link and
+# print analysis metrics. check-agent-docs checks the names of the articles.
+args = ["check", "--strict", "--only", "structure", "skills/"]
+files = '^skills/'
+priority = "lint"
+
+
 # Shell: ShellCheck (checks shell scripts for common issues)
 # Unfortunately, ShellCheck's standard pre-commit hook calls into Docker,
 #   which doesn't work well in CI, since the CI runs in a container.
