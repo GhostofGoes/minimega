@@ -30,7 +30,9 @@ GENERATED = ("reference/minimega", "reference/minirouter")
 AGENTS_MAX_BYTES = 32 * 1024
 
 URL_RE = re.compile(re.escape(DOCS_URL) + r"[^\s)>\]\"'`]*")
-NAME_RE = re.compile(r"`([a-z0-9_-]+)`")
+NAME_RE = re.compile(r"`([A-Za-z0-9_./-]+)`")
+# A table cell: text without a pipe, or a code span, which can have a pipe.
+CELL_RE = re.compile(r"(?:`[^`]*`|[^|`])+")
 
 
 def docs_page(path):
@@ -44,17 +46,23 @@ def docs_page(path):
 
 
 def article_names(text):
-    """Return the names in the Article column of each table of a skill file."""
+    """Return the names in the Article column of each table of a skill file.
+
+    A name is a code span, such as `usage`. A link in that column, such as one
+    to a reference file of the skill, is not an article name.
+    """
     names = []
     column = None
     for line in text.splitlines():
-        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
         if not line.lstrip().startswith("|"):
             column = None
-        elif "Article" in cells:
-            column = cells.index("Article")
+            continue
+        cells = [cell.strip() for cell in CELL_RE.findall(line.strip().strip("|"))]
+        headers = [cell.lower() for cell in cells]
+        if "article" in headers or "articles" in headers:
+            column = headers.index("article" if "article" in headers else "articles")
         elif column is not None and column < len(cells):
-            names += NAME_RE.findall(cells[column])
+            names += NAME_RE.findall(re.sub(r"\[[^\]]*\]\([^)]*\)", "", cells[column]))
     return names
 
 
@@ -80,15 +88,19 @@ def check_skill_links():
 
 
 def check_agents_size():
-    tracked = subprocess.run(
-        ["git", "ls-files", "--", "AGENTS.md", "*/AGENTS.md"],
+    # The tracked files and the new ones, without the ignored ones.
+    command = ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+    listed = subprocess.run(
+        [*command, "--", "AGENTS.md", "*/AGENTS.md"],
         cwd=ROOT,
         check=True,
         capture_output=True,
         text=True,
-    ).stdout.split()
+    ).stdout.split("\0")
     sizes = {
-        pathlib.PurePosixPath(name): (ROOT / name).stat().st_size for name in tracked
+        pathlib.PurePosixPath(name): (ROOT / name).stat().st_size
+        for name in listed
+        if name and (ROOT / name).is_file()  # git still lists a deleted file
     }
     problems = []
     for name in sorted(sizes):
@@ -111,17 +123,20 @@ def check_agents_size():
 
 def check_plugin_skills():
     manifest = ROOT / ".claude-plugin" / "marketplace.json"
-    plugins = json.loads(manifest.read_text(encoding="utf-8"))["plugins"]
-    listed = {
-        pathlib.PurePosixPath(skill)
-        for plugin in plugins
-        for skill in plugin.get("skills", [])
-    }
+    name = manifest.relative_to(ROOT)
+    try:
+        plugins = json.loads(manifest.read_text(encoding="utf-8"))["plugins"]
+        listed = {
+            pathlib.PurePosixPath(skill)
+            for plugin in plugins
+            for skill in plugin.get("skills", [])
+        }
+    except (OSError, ValueError, LookupError, TypeError, AttributeError) as error:
+        return [f"{name}: cannot read the `skills` list of each plugin: {error!r}"]
     found = {
         pathlib.PurePosixPath("skills") / path.parent.name
         for path in (ROOT / "skills").glob("*/SKILL.md")
     }
-    name = manifest.relative_to(ROOT)
     problems = [
         f"{name}: the skill {skill} is not in a `skills` list"
         for skill in sorted(found - listed)
