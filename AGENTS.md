@@ -126,18 +126,22 @@ fields, and never accept `.got` without reviewing it.
 
 ### Live integration tests
 
-[`tests/live/`](tests/live/) boots KVM topologies from a minimega Docker image
-and drives them over the command socket. On `master`, CI runs it after the
-Docker workflow publishes an image. On a pull request, the live test job
-builds the image itself. It needs root, Docker, `/dev/kvm`, and the
+[`tests/live/`](tests/live/) boots KVM topologies from the minimega and miniweb
+Docker images and drives them over the command socket. On `master`, CI runs it
+after the Docker workflow publishes the images. On a pull request, the live test
+job builds the images itself. It needs root, Docker, `/dev/kvm`, and the
 `openvswitch` module. Each test group is a sub-folder (a `topology.mm` plus its `//go:build
 live` Go tests); `tests/live/harness/` is the shared helper package, and
-`tests/live/core/` is the 23-VM group; the guest image is built by the
+`tests/live/core/` is the 23-VM group and `tests/live/containers/` the
+container group; the guest image is built by the
 image's own `vmbetter` from `tests/live/image/live.conf`. CI caches the guest
-and replaces its agents with the image's. See
-[`tests/live/README.md`](tests/live/README.md).
+and replaces its agents with the image's.
+`tests/live/stop.sh` checks that containers stop with minimega in Docker and
+under systemd. See [`tests/live/README.md`](tests/live/README.md).
 
 ```bash
+docker build --target minimega -t minimega:dev -f docker/Dockerfile .
+docker build --target miniweb -t miniweb:dev -f docker/Dockerfile .
 sudo LIVE_PULL=0 tests/live/run.sh minimega:dev
 go vet -tags live ./tests/live/...
 ```
@@ -145,7 +149,7 @@ go vet -tags live ./tests/live/...
 Keep each group's `topology.mm` and `topology_test.go` in sync (for example
 `tests/live/core/topology.mm` and `tests/live/core/topology_test.go`), and
 extend the live tests when a change affects VM lifecycle, networking,
-minirouter, or miniccc behavior.
+minirouter, miniccc, pipe, or container behavior.
 
 ## Change conventions
 

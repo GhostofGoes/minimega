@@ -76,14 +76,18 @@ type Namespace struct {
 	// QueuedVMs toggles whether we should queue VMs or not when launching
 	QueueVMs bool
 
+	// index of the names and UUIDs in queue, nil until a Queue needs it
+	queuedNames map[string][]string
+	queuedUUIDs map[string]bool
+
 	vmConfig      VMConfig
 	savedVMConfig map[string]VMConfig
 
-	// configLock protects savedVMConfig, queue, launching, and the writes that
-	// replace vmConfig, its BaseConfig, or its Networks. Hold it to read them
-	// from a different goroutine. "ns add-hosts" and "ns del-hosts" also hold it
-	// when they change Hosts, and vmInfoCommands holds it to read Hosts. Other
-	// readers of Hosts do not hold it.
+	// configLock protects savedVMConfig, queue, launching, hugepagesMountPath,
+	// and the writes that replace vmConfig, its BaseConfig, or its Networks.
+	// Hold it to read them from a different goroutine. "ns add-hosts" and
+	// "ns del-hosts" also hold it when they change Hosts, and vmInfoCommands
+	// holds it to read Hosts. Other readers of Hosts do not hold it.
 	configLock sync.Mutex
 
 	// launching counts the queued VMs that are launching. These VMs can be
@@ -244,18 +248,17 @@ func (n *Namespace) Destroy() error {
 		log.Error("unable to delete mirrors: %v", err)
 	}
 
-	// Kill and flush all the VMs
+	// Kill and flush all the VMs, including the VMs that are launching
+	n.WaitLaunches()
 	n.Kill(Wildcard)
 	n.flushAll(n.ccServer)
 
 	// Stop ron server
 	n.ccServer.Destroy()
 
-	// Delete any Taps associated with the namespace, then destroy them and
-	// the VM taps in one pass of the reaper
-	err := n.destroyTaps()
-	reapTaps()
-	if err != nil {
+	// Delete any Taps associated with the namespace. hostTapDelete destroys
+	// them and the VM taps in one pass of the reaper.
+	if err := hostTapDelete(n, Wildcard); err != nil {
 		return err
 	}
 
@@ -264,27 +267,6 @@ func (n *Namespace) Destroy() error {
 	mustWrite(filepath.Join(*f_base, "vlans"), vlanInfo())
 
 	n.ccServer.Destroy()
-
-	return nil
-}
-
-// destroyTaps marks the host taps of the namespace as defunct.
-func (n *Namespace) destroyTaps() error {
-	for t := range n.Taps {
-		tap, err := bridges.FindTap(t)
-		if err != nil {
-			return err
-		}
-
-		br, err := getBridge(tap.Bridge)
-		if err != nil {
-			return err
-		}
-
-		if err := br.DestroyTap(tap.Name); err != nil {
-			return err
-		}
-	}
 
 	return nil
 }
@@ -305,15 +287,23 @@ func (n *Namespace) Queue(arg string, vmType VMType, vmConfig VMConfig) ([]strin
 		return nil, errors.New("cannot launch multiple VMs with a pre-configured UUID")
 	}
 
-	// look for name and UUID conflicts across the namespace. takenName maps
-	// vmNameKey of each name to the names with that key.
+	if vmType == ANDROID && vmConfig.VNCListenPort != 0 {
+		return nil, errAndroidVNCPort
+	}
+
+	if len(names) > 1 && vmType == KVM && vmConfig.VNCListenPort != 0 {
+		return nil, errors.New("cannot launch multiple VMs with a pre-configured VNC port")
+	}
+
+	// Look for name and UUID conflicts across the namespace. With queueing,
+	// Schedule does this one time for all the queued VMs, because a `vm info`
+	// on each host for each queued VM is slow with many VMs. takenName and
+	// takenUUID then stay empty.
 	takenName := map[string][]string{}
 	takenUUID := map[string]bool{}
 
-	for _, vm := range globalVMs(n) {
-		key := vmNameKey(vm.GetName())
-		takenName[key] = append(takenName[key], vm.GetName())
-		takenUUID[vm.GetUUID()] = true
+	if !n.QueueVMs {
+		takenName, takenUUID = takenVMs(globalVMs(n))
 	}
 
 	for _, name := range names {
@@ -336,40 +326,37 @@ func (n *Namespace) Queue(arg string, vmType VMType, vmConfig VMConfig) ([]strin
 		return nil, fmt.Errorf("vm already exists with UUID `%s`", vmConfig.UUID)
 	}
 
-	// check the queued VM names only, so that an existing VM gives no second
-	// warning
-	takenName = map[string][]string{}
+	n.configLock.Lock()
+	defer n.configLock.Unlock()
 
-	for _, q := range n.queued() {
-		for _, name := range q.Names {
-			if name != "" {
-				key := vmNameKey(name)
-				takenName[key] = append(takenName[key], name)
-			}
-		}
-		takenUUID[q.VMConfig.UUID] = true
-	}
+	// look for conflicts with the queued VMs. The index has the queued VM
+	// names only, so that an existing VM gives no second warning.
+	n.indexQueue()
 
 	for _, name := range names {
-		warning, err := nameTaken(takenName, name, "queued")
+		warning, err := nameTaken(n.queuedNames, name, "queued")
 		if err != nil {
 			return nil, err
 		}
 		warnings = appendWarning(warnings, warning)
 	}
 
-	if takenUUID[vmConfig.UUID] && vmConfig.UUID != "" {
+	if n.queuedUUIDs[vmConfig.UUID] && vmConfig.UUID != "" {
 		return nil, fmt.Errorf("vm already queued with UUID `%s`", vmConfig.UUID)
 	}
 
-	n.configLock.Lock()
-	defer n.configLock.Unlock()
-
-	n.queue = append(n.queue, &QueuedVMs{
+	q := &QueuedVMs{
 		VMConfig: vmConfig,
 		VMType:   vmType,
 		Names:    names,
-	})
+	}
+
+	if vmType == CONTAINER {
+		q.FilesystemTar = tarSource(vmConfig.FilesystemPath)
+	}
+
+	n.queue = append(n.queue, q)
+	n.addToQueueIndex(q)
 
 	for _, warning := range warnings {
 		log.Warn("%v", warning)
@@ -458,6 +445,84 @@ func (n *Namespace) copyVMConfig(name string) (config VMConfig, done func(), err
 	return config, func() { n.endLaunch(pending) }, nil
 }
 
+// takenVMs returns the names and the UUIDs of vms. The first map has
+// vmNameKey of each name and the names with that key.
+func takenVMs(vms []VM) (map[string][]string, map[string]bool) {
+	takenName := map[string][]string{}
+	takenUUID := map[string]bool{}
+
+	for _, vm := range vms {
+		key := vmNameKey(vm.GetName())
+		takenName[key] = append(takenName[key], vm.GetName())
+		takenUUID[vm.GetUUID()] = true
+	}
+
+	return takenName, takenUUID
+}
+
+// vmConflicts returns an error when a queued VM has the name or UUID of one of
+// the VMs in vms. It returns a warning for each queued VM name that differs
+// from the name of one of the VMs only in letter case.
+func vmConflicts(vms []VM, queue []*QueuedVMs) ([]string, error) {
+	takenName, takenUUID := takenVMs(vms)
+
+	var warnings []string
+
+	for _, q := range queue {
+		for _, name := range q.Names {
+			warning, err := nameTaken(takenName, name, "exists")
+			if err != nil {
+				return nil, err
+			}
+			warnings = appendWarning(warnings, warning)
+		}
+
+		if takenUUID[q.VMConfig.UUID] && q.VMConfig.UUID != "" {
+			return nil, fmt.Errorf("vm already exists with UUID `%s`", q.VMConfig.UUID)
+		}
+	}
+
+	return warnings, nil
+}
+
+// clearQueue removes all the queued VMs and the index of their names and
+// UUIDs. The caller must hold configLock.
+func (n *Namespace) clearQueue() {
+	n.queue = nil
+	n.queuedNames, n.queuedUUIDs = nil, nil
+}
+
+// indexQueue makes the index of the names and UUIDs in the queue, if it does
+// not exist. The caller must hold configLock.
+func (n *Namespace) indexQueue() {
+	if n.queuedNames != nil {
+		return
+	}
+
+	n.queuedNames = map[string][]string{}
+	n.queuedUUIDs = map[string]bool{}
+
+	for _, q := range n.queue {
+		n.addToQueueIndex(q)
+	}
+}
+
+// addToQueueIndex adds the names and UUID of q to the index of the queue, if
+// the index exists. The caller must hold configLock.
+func (n *Namespace) addToQueueIndex(q *QueuedVMs) {
+	if n.queuedNames == nil {
+		return
+	}
+
+	for _, name := range q.Names {
+		if name != "" {
+			key := vmNameKey(name)
+			n.queuedNames[key] = append(n.queuedNames[key], name)
+		}
+	}
+	n.queuedUUIDs[q.VMConfig.UUID] = true
+}
+
 // hostStats returns stats from hosts in the namespace.
 func (n *Namespace) hostStats() []*HostStats {
 	// run `host` across the namespace
@@ -489,8 +554,32 @@ func (n *Namespace) hostStats() []*HostStats {
 // If dryRun is true, the scheduler will determine VM placement but not
 // actually launch any VMs so that the user can tinker with the schedule.
 func (n *Namespace) Schedule(dryRun bool) error {
+	_, err := n.scheduleResponse(dryRun, nil)
+	return err
+}
+
+// scheduleResponse runs the scheduler for a command. It logs the warnings of
+// the scheduler that are not in known, and returns known with those warnings
+// added.
+func (n *Namespace) scheduleResponse(dryRun bool, known []string) ([]string, error) {
+	warnings, err := n.scheduleWarnings(dryRun)
+
+	for _, warning := range warnings {
+		if !slices.Contains(known, warning) {
+			log.Warn("%v", warning)
+			known = append(known, warning)
+		}
+	}
+
+	return known, err
+}
+
+// scheduleWarnings does the work of Schedule. It also returns a warning for
+// each queued VM name that differs from the name of a VM in the namespace only
+// in letter case. It returns no warnings with an error.
+func (n *Namespace) scheduleWarnings(dryRun bool) ([]string, error) {
 	if len(n.Hosts) == 0 {
-		return errors.New("namespace must contain at least one host to launch VMs")
+		return nil, errors.New("namespace must contain at least one host to launch VMs")
 	}
 
 	// Keep the snapshot in launching because a flush can remove it from queue
@@ -498,17 +587,17 @@ func (n *Namespace) Schedule(dryRun bool) error {
 	defer done()
 
 	if len(queue) == 0 {
-		return errors.New("namespace must contain at least one queued VM to launch VMs")
+		return nil, errors.New("namespace must contain at least one queued VM to launch VMs")
 	}
 
 	// already have assignment so if we're not doing a dry run, run it
 	if n.assignment != nil && !dryRun {
 		if err := n.schedule(n.assignment, queue); err != nil {
-			return err
+			return nil, err
 		}
 
 		n.assignment = nil
-		return nil
+		return nil, nil
 	}
 
 	// otherwise, generate a fresh assignment
@@ -522,8 +611,17 @@ func (n *Namespace) Schedule(dryRun bool) error {
 		}
 	}
 
+	vms := globalVMs(n)
+
+	// The queued VMs were not checked against the VMs in the namespace when
+	// queueing was enabled.
+	warnings, err := vmConflicts(vms, queue)
+	if err != nil {
+		return nil, err
+	}
+
 	// resolve any "colocated" VMs for VMs that are already launched
-	for _, vm := range globalVMs(n) {
+	for _, vm := range vms {
 		for _, q := range queue {
 			if q.Colocate == vm.GetName() {
 				q.Schedule = vm.GetHost()
@@ -534,15 +632,19 @@ func (n *Namespace) Schedule(dryRun bool) error {
 	// Create the host -> VMs assignment
 	assignment, err := schedule(queue, hostStats, hostSorter)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if dryRun {
 		n.assignment = assignment
-		return nil
+		return warnings, nil
 	}
 
-	return n.schedule(assignment, queue)
+	if err := n.schedule(assignment, queue); err != nil {
+		return nil, err
+	}
+
+	return warnings, nil
 }
 
 // schedule launches the VMs in assignment. queue is the copy of the queue that
@@ -571,49 +673,54 @@ func (n *Namespace) schedule(assignment map[string][]*QueuedVMs, queue []*Queued
 
 	n.scheduleStats = append(n.scheduleStats, stats)
 
-	// Result of vm launch commands
-	respChan := make(chan minicli.Responses)
+	// set names here instead of on the remote host to ensure that we get
+	// names that are unique across the namespace
+	for _, queue := range assignment {
+		for _, q := range queue {
+			for i, name := range q.Names {
+				if name == "" {
+					q.Names[i] = fmt.Sprintf("vm-%v", n.vmID.Next())
+				}
+			}
+		}
+	}
+
+	results := make(chan scheduleResult)
 
 	var wg sync.WaitGroup
 
 	for host, queue := range assignment {
-		wg.Add(1)
+		// limit the launches in progress on each host
+		slots := make(chan struct{}, scheduleHostParallel())
 
-		go func(host string, queue []*QueuedVMs) {
-			defer wg.Done()
+		for _, q := range queue {
+			wg.Add(1)
 
-			for _, q := range queue {
-				// set name here instead of on the remote host to ensure that we
-				// get names that are unique across the namespace
-				for i, name := range q.Names {
-					if name == "" {
-						q.Names[i] = fmt.Sprintf("vm-%v", n.vmID.Next())
-					}
-				}
+			go func(host string, q *QueuedVMs) {
+				defer wg.Done()
 
-				n.hostLaunch(host, q, respChan)
-			}
-		}(host, queue)
+				slots <- struct{}{}
+				defer func() { <-slots }()
+
+				results <- scheduleLaunch(n, host, q)
+			}(host, q)
+		}
 	}
 
 	go func() {
 		wg.Wait()
-		close(respChan)
+		close(results)
 	}()
 
-	// Collect all the responses and log them
-	for resps := range respChan {
-		for _, resp := range resps {
-			if resp.Error != "" {
-				stats.failures += 1
-				log.Error("launch error, host %v -- %v", resp.Host, resp.Error)
-			} else {
-				// Response should number of VMs launched
-				i, _ := strconv.Atoi(resp.Response)
-				stats.launched += i
+	// Collect all the results and log them
+	for r := range results {
+		stats.launched += r.launched
+		stats.failures += r.failed
 
-				log.Debug("launch response, host %v -- %v", resp.Host, resp.Response)
-			}
+		if r.err != "" {
+			log.Error("launch error, host %v -- %v", r.host, r.err)
+		} else {
+			log.Debug("launch response, host %v -- %v launched", r.host, r.launched)
 		}
 	}
 
@@ -689,11 +796,39 @@ func (n *Namespace) Launch(requestor string, q *QueuedVMs) []error {
 
 	// collect all the errors
 	errs := []error{}
-	for err := range n.VMs.Launch(requestor, n.Name, q) {
+	for err := range n.VMs.Launch(requestor, n.Name, n.launchVMs(q)) {
 		errs = append(errs, err)
 	}
 
 	return errs
+}
+
+// launchVMs returns a copy of q with the optimizations of this namespace that
+// apply when this host launches the VMs. It does not change q, because
+// launching and the scheduler refer to q. Only KVM VMs, including bare-metal
+// VMs, use hugepages.
+func (n *Namespace) launchVMs(q *QueuedVMs) *QueuedVMs {
+	n.configLock.Lock()
+	defer n.configLock.Unlock()
+
+	res := *q
+
+	// only the namespace sets the path, so ignore a path in the queued config
+	res.KVMConfig.hugepagesMountPath = ""
+	if res.VMType == KVM {
+		res.KVMConfig.hugepagesMountPath = n.hugepagesMountPath
+	}
+
+	return &res
+}
+
+// setHugepagesMountPath sets the hugetlbfs mount path for the KVM VMs that this
+// host launches in the namespace. An empty path disables hugepages.
+func (n *Namespace) setHugepagesMountPath(path string) {
+	n.configLock.Lock()
+	defer n.configLock.Unlock()
+
+	n.hugepagesMountPath = path
 }
 
 // startLaunch adds qs to launching until endLaunch. Also removes the VMs in
@@ -707,6 +842,7 @@ func (n *Namespace) startLaunch(qs, dequeue []*QueuedVMs) {
 		n.queue = slices.DeleteFunc(slices.Clone(n.queue), func(q *QueuedVMs) bool {
 			return slices.Contains(dequeue, q)
 		})
+		n.queuedNames, n.queuedUUIDs = nil, nil
 	}
 
 	n.addLaunching(qs)
@@ -748,27 +884,57 @@ func (ns *Namespace) NewCommand(c *ron.Command) int {
 	return id
 }
 
+// scheduleResult is the result of the launch of one queued entry on one host.
+type scheduleResult struct {
+	host             string
+	launched, failed int
+	err              string
+}
+
+// scheduleLaunch launches q on host. Tests replace it.
+var scheduleLaunch = (*Namespace).hostLaunch
+
+// scheduleHostParallel returns the maximum number of launches in progress on
+// each host. Tests replace it.
+var scheduleHostParallel = runtime.NumCPU
+
 // hostLaunch launches a queuedVM on the specified host and namespace.
-func (n *Namespace) hostLaunch(host string, queued *QueuedVMs, respChan chan<- minicli.Responses) {
+func (n *Namespace) hostLaunch(host string, queued *QueuedVMs) scheduleResult {
 	log.Info("scheduling %v %v VMs on %v", len(queued.Names), queued.VMType, host)
+
+	res := scheduleResult{host: host}
 
 	// Launching the VMs locally
 	if host == hostname {
-		resp := &minicli.Response{
-			Host:     hostname,
-			Response: strconv.Itoa(len(queued.Names)),
+		errs := n.Launch("", queued)
+
+		res.launched = launchedCount(len(queued.Names), errs)
+		res.failed = len(queued.Names) - res.launched
+		if err := makeErrSlice(errs); err != nil {
+			res.err = err.Error()
 		}
 
-		if err := makeErrSlice(n.Launch("", queued)); err != nil {
-			resp.Error = err.Error()
-		}
-
-		respChan <- minicli.Responses{resp}
-
-		return
+		return res
 	}
 
-	forward(meshageLaunch(host, n.Name, queued), respChan)
+	var resp *minicli.Response
+	for resps := range meshageLaunch(host, n.Name, queued) {
+		if len(resps) > 0 {
+			resp = resps[0]
+		}
+	}
+
+	if resp == nil {
+		res.failed = len(queued.Names)
+		res.err = "timed out"
+		return res
+	}
+
+	res.launched, _ = strconv.Atoi(resp.Response)
+	res.failed = len(queued.Names) - res.launched
+	res.err = resp.Error
+
+	return res
 }
 
 // hostSlice converts the hosts map into a slice of hostnames

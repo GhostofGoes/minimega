@@ -6,12 +6,15 @@ package ron
 
 import (
 	"encoding/gob"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/miniplumber"
@@ -79,9 +82,10 @@ type client struct {
 	// writeMu serializes calls to enc.Encode
 	writeMu sync.Mutex
 
-	conn io.ReadWriteCloser
-	enc  *gob.Encoder
-	dec  *gob.Decoder
+	conn  io.ReadWriteCloser
+	enc   *gob.Encoder
+	dec   *gob.Decoder
+	limit *limitReader // caps the size of each message read by dec
 
 	// maxCommandID is the highest command ID that we have processed for this
 	// client. Should be reset if the command counter is reset.
@@ -92,6 +96,18 @@ type client struct {
 
 	// Namespace for the VM, set during handshake
 	Namespace string
+
+	// uuid is the UUID bound to the connection, set during handshake. Unlike
+	// Client.UUID, it can be read without clientLock.
+	uuid string
+
+	// policy is the cc policy of the client's VM, set during handshake
+	policy string
+
+	// policyTunnel is the tunnel of this connection for the strict policy,
+	// which accepts only the CONNECT requests of the reverse tunnels that the
+	// tunnel requested. It is set after the tunnel handshake.
+	policyTunnel atomic.Pointer[minitunnel.Tunnel]
 
 	// pipe readers and writers; pipesClosed is set once the client is
 	// dropped so late pipe messages are ignored
@@ -110,13 +126,67 @@ type client struct {
 	// updating is true while the server holds commands for the client during
 	// an auto-update. Protected by Server.clientLock.
 	updating bool
+
+	shutdownOnce sync.Once
 }
 
 func (c *client) sendMessage(m *Message) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
-	return c.enc.Encode(m)
+	return c.encode(m)
+}
+
+// encode writes m to the client in writeTimeout, and closes the connection
+// when the write times out. The caller must hold writeMu.
+func (c *client) encode(m *Message) error {
+	d, ok := c.conn.(interface{ SetWriteDeadline(time.Time) error })
+	if ok {
+		d.SetWriteDeadline(time.Now().Add(time.Duration(writeTimeout.Load())))
+	}
+
+	err := c.enc.Encode(m)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		warnLimited(c.uuid+":write", "closing cc client %v: write timed out", c.uuid)
+		c.conn.Close()
+	} else if ok {
+		d.SetWriteDeadline(time.Time{})
+	}
+
+	return err
+}
+
+// decode reads the next message from the client, enforcing the size limits
+// of limit.
+func (c *client) decode(m *Message) error {
+	if c.limit != nil {
+		c.limit.reset()
+		defer c.limit.release()
+	}
+
+	return c.dec.Decode(m)
+}
+
+// closeConn closes the connection and the heartbeat of the client. Closing
+// the heartbeat also releases a PIPE_DATA write blocked in pipeHandler. It is
+// safe to call more than once, and it does not wait for pipeLock, so the
+// caller can hold Server.clientLock.
+func (c *client) closeConn() {
+	c.shutdownOnce.Do(func() {
+		c.conn.Close()
+
+		if c.cancelHeartbeat != nil {
+			close(c.cancelHeartbeat)
+		}
+	})
+}
+
+// shutdown closes the connection, the heartbeat, and the pipes of the client.
+// It is safe to call more than once. The caller must not hold
+// Server.clientLock, see Server.dropClient.
+func (c *client) shutdown() {
+	c.closeConn()
+	c.closePipes()
 }
 
 // HasCapability reports whether the client advertises the capability.
@@ -233,12 +303,25 @@ func (c *client) closePipes() {
 	}
 }
 
-func (c *client) pipeHandler(plumber *miniplumber.Plumber, m *Message) {
+// pipeHandler handles a pipe message from the client. It returns an error
+// only for a malformed message.
+func (c *client) pipeHandler(plumber *miniplumber.Plumber, m *Message) error {
+	if !validPipeName(m.Pipe) {
+		return invalidf("pipe name %q", truncate(m.Pipe, maxErrorLog))
+	}
+	if m.PipeMode < PIPE_NEW_READER || m.PipeMode > PIPE_DATA {
+		return invalidf("pipe mode %v", m.PipeMode)
+	}
+	if plumber == nil {
+		warnLimited(c.uuid+":pipe", "cc client %v: dropping pipe messages: this server has no plumber, so pipes do not work (for example with rond)", c.uuid)
+		return nil
+	}
+
 	c.pipeLock.Lock()
 	defer c.pipeLock.Unlock()
 
 	if c.pipesClosed {
-		return
+		return nil
 	}
 
 	pipe := m.Pipe
@@ -246,17 +329,31 @@ func (c *client) pipeHandler(plumber *miniplumber.Plumber, m *Message) {
 		pipe = fmt.Sprintf("%v//%v", c.Namespace, m.Pipe)
 	}
 
+	full := func() bool {
+		if len(c.pipeReaders)+len(c.pipeWriters) < MaxPipes {
+			return false
+		}
+		warnLimited(c.uuid+":pipe", "cc client %v: refused pipe %v: more than %d open pipes", c.uuid, m.Pipe, MaxPipes)
+		return true
+	}
+
 	switch m.PipeMode {
 	case PIPE_NEW_READER:
 		// register a new reader, if the client doesn't already have a
 		// reader on this pipe
-		if _, ok := c.pipeReaders[pipe]; !ok {
+		if _, ok := c.pipeReaders[pipe]; !ok && !full() {
 			p := plumber.NewReader(pipe)
 			c.pipeReaders[pipe] = p
 			go func() {
-				for {
+				for open := true; open; {
 					select {
-					case v := <-p.C:
+					case v, ok := <-p.C:
+						// miniplumber closes C after Done
+						if !ok {
+							open = false
+							break
+						}
+
 						c.sendMessage(&Message{
 							Type:     MESSAGE_PIPE,
 							Pipe:     m.Pipe, // use the non-namespace pipe name for downstream
@@ -264,32 +361,32 @@ func (c *client) pipeHandler(plumber *miniplumber.Plumber, m *Message) {
 							PipeData: v,
 						})
 					case <-p.Done:
-						// If p is still registered, miniplumber closed it
-						// on its own: drop it and signal the close
-						// downstream. Otherwise the guest closed it and
-						// may already have opened a new reader on this
-						// pipe, which a close signal would kill.
-						c.pipeLock.Lock()
-						mine := c.pipeReaders[pipe] == p
-						if mine {
-							delete(c.pipeReaders, pipe)
-						}
-						c.pipeLock.Unlock()
-
-						if mine {
-							c.sendMessage(&Message{
-								Type:     MESSAGE_PIPE,
-								Pipe:     m.Pipe, // use the non-namespace pipe name for downstream
-								PipeMode: PIPE_CLOSE_READER,
-							})
-						}
-						return
+						open = false
 					}
+				}
+
+				// If p is still registered, miniplumber closed it on its
+				// own: drop it and signal the close downstream. Otherwise
+				// the guest closed it and may already have opened a new
+				// reader on this pipe, which a close signal would kill.
+				c.pipeLock.Lock()
+				mine := c.pipeReaders[pipe] == p
+				if mine {
+					delete(c.pipeReaders, pipe)
+				}
+				c.pipeLock.Unlock()
+
+				if mine {
+					c.sendMessage(&Message{
+						Type:     MESSAGE_PIPE,
+						Pipe:     m.Pipe, // use the non-namespace pipe name for downstream
+						PipeMode: PIPE_CLOSE_READER,
+					})
 				}
 			}()
 		}
 	case PIPE_NEW_WRITER:
-		if _, ok := c.pipeWriters[pipe]; !ok {
+		if _, ok := c.pipeWriters[pipe]; !ok && !full() {
 			p := plumber.NewWriter(pipe)
 			c.pipeWriters[pipe] = p
 		}
@@ -316,10 +413,9 @@ func (c *client) pipeHandler(plumber *miniplumber.Plumber, m *Message) {
 			case <-c.cancelHeartbeat:
 			}
 		} else {
-			log.Error("no such pipe: %v", pipe)
+			warnLimited(c.uuid+":nopipe", "no such pipe: %v", pipe)
 		}
-	default:
-		log.Error("unknown message type: %v", m.PipeMode)
-		return
 	}
+
+	return nil
 }
