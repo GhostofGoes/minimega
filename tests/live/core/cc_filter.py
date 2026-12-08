@@ -33,7 +33,11 @@ def main():
     other = minimega.connect(path, namespace=namespace)
 
     ids = {}
-    result = {'has_cc_with_filter': mm.has_cc_with_filter(), 'ids': ids}
+    result = {
+        'has_cc_with_filter': mm.has_cc_with_filter(),
+        'has_cc_command_prefix': mm.has_cc_command_prefix(),
+        'ids': ids,
+    }
 
     try:
         # Another connection sets a filter and leaves it set.
@@ -46,6 +50,10 @@ def main():
         # Several pairs, one for each argument: all of them must match.
         ids['with_filter_pairs'] = command_id(
             mm.cc_with_filter('role=server', 'lan=d').cc_exec('hostname'))
+
+        # A command that names its prefix, too.
+        ids['command_prefix'] = command_id(
+            only_first.cc_exec('prefix=live-python hostname'))
 
         # The filter of this connection, while the other connection sets its
         # own again inside the block.

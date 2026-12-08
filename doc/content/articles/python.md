@@ -134,6 +134,24 @@ itself for the others, such as `cc_responses`.
 `cc with-filter` is not in older versions of minimega. `has_cc_with_filter()`
 reports whether the connected minimega has it.
 
+To group commands under a prefix, name the prefix in the command with the
+`prefix=` option of `cc_exec`, `cc_exec_once`, `cc_background` and
+`cc_background_once`. `cc_prefix(...)` sets one prefix for the whole namespace,
+which every connection shares, so another program can change it between your
+`cc_prefix` call and your command:
+
+```python
+with minimega.connect() as mm:
+    one = mm.cc_with_filter("uuid=abc")
+    one.cc_exec("prefix=uptime uptime")
+    one.cc_exec("prefix=uptime cat /proc/loadavg")
+    print(mm.cc_responses("uptime"))
+```
+
+A prefix cannot be a number or `all`. Older versions of minimega do not have
+the option and run `prefix=uptime` as the program;
+`has_cc_command_prefix()` reports whether the connected minimega has it.
+
 `cc_filtered(...)` scopes a group of `cc` commands instead and automatically
 clears the filter when the block exits:
 

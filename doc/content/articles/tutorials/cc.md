@@ -443,6 +443,37 @@ After the commands complete, we'll look at the responses.
 
 [Download this example](cc/prefix2.mm){ download="prefix2.mm" }
 
+A prefix also names its commands for `cc delete command` and `cc delete
+response`. A prefix cannot be a number or `all`, because those commands and
+`cc responses` read a number as a command ID and `all` as every command. On a
+cluster, each host gives its own IDs to commands, so use a prefix to name the
+same commands on every host.
+
+### Naming the Prefix of One Command
+
+The prefix from `cc prefix` is one setting for the namespace, and all
+connections share it. If two programs each set a prefix and send a command,
+one program's command can get the prefix of the other. That program then waits
+for responses that never come, or reads and deletes the commands of the other
+program.
+
+A program should name the prefix in the command instead. `exec`, `exec-once`,
+`background` and `background-once` take a `prefix=` option before the command,
+like `stdin=` and `session=`. The prefix from `cc prefix` is not used and is
+not changed:
+
+```minimega title="prefix3.mm"
+--8<-- "articles/tutorials/cc/prefix3.mm"
+```
+
+[Download this example](cc/prefix3.mm){ download="prefix3.mm" }
+
+`prefix=` without a value sends the command without a prefix, whatever prefix
+is set. The other commands that are sent to clients, such as `send` and
+`recv`, do not have the option and get the prefix from `cc prefix`. Older
+versions of minimega do not have the option: they run `prefix=foo` as the
+program.
+
 <a id="TOC_8."></a>
 
 ## Filtering Clients

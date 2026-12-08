@@ -206,6 +206,12 @@ See `doc/content/articles/vnc.md`.
   uses the filter that was set most recently in the namespace. After `clear cc
   filter` a connection reaches every client; `clear cc` makes it use the
   shared filter again.
+- To group `cc` commands under a prefix from a program, name the prefix in
+  the command: `cc exec prefix=<name> <command>` (also `exec-once`,
+  `background`, `background-once`), then `cc responses <name>`. `cc prefix`
+  is one setting that all connections of a namespace share. A prefix cannot
+  be a number or `all`. Command IDs are per host; a prefix names the same
+  commands on every host of a cluster.
 - `lib/minimega.py` is not checked in; git ignores the file, and the file
   only exists after `scripts/build.bash` generates it with `pyapigen` from the
   built binary. Never edit it directly, and do not report it missing from a

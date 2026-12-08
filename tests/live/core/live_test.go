@@ -80,6 +80,7 @@ func TestLive(t *testing.T) {
 		p("CCFilterTag", testCCFilterTag, cc),
 		p("CCWithFilter", testCCWithFilter, cc),
 		p("CCFilterPerConnection", testCCFilterPerConnection, cc),
+		p("CCCommandPrefix", testCCCommandPrefix, cc),
 		p("CCPythonBinding", testCCPythonBinding, cc),
 		p("CCExitCode", testCCExitCode, cc),
 		p("CCSendRecv", testCCSendRecv, cc),
@@ -976,6 +977,132 @@ func testCCFilterPerConnection(t *testing.T) {
 	wantResponders(t, "second connection, read again", harness.CCResults(t, idB), "host-c2")
 }
 
+// testCCCommandPrefix checks that the prefix= option gives one cc command its
+// prefix, and that it does not use or change the prefix of the namespace,
+// which all connections share.
+func testCCCommandPrefix(t *testing.T) {
+	a, b := harness.NewConn(t), harness.NewConn(t)
+	t.Cleanup(func() { a.Run("clear cc prefix") })
+
+	shownPrefix := func() string {
+		t.Helper()
+		var out []string
+		for _, r := range a.MustRun(t, "cc prefix") {
+			out = append(out, r.Response)
+		}
+		return strings.Join(out, ",")
+	}
+	wantPrefix := func(what string, id int, want string) {
+		t.Helper()
+		if got := harness.CCCommandPrefix(t, id); got != want {
+			t.Errorf("%v: cc commands shows prefix %q for command %d, want %q", what, got, id, want)
+		}
+	}
+
+	// One program sets the prefix of the namespace and leaves it set.
+	a.MustRun(t, "cc prefix live-shared")
+
+	// Another program names the prefix in its commands.
+	const own = "live-own"
+	res, execID := b.CC(t, "with-filter name=host-b1 exec prefix="+own+" echo own-exec", 1, time.Minute)
+	wantResponders(t, "exec prefix="+own, res, "host-b1")
+	if got := strings.TrimSpace(res["host-b1"].Stdout); got != "own-exec" {
+		t.Errorf("exec prefix=%v: stdout = %q, want own-exec: the option must not be sent to the client", own, got)
+	}
+	wantPrefix("exec prefix="+own, execID, own)
+
+	res, onceID := b.CC(t, "with-filter name=host-c2 exec-once prefix="+own+" echo own-exec-once", 1, time.Minute)
+	wantResponders(t, "exec-once prefix="+own, res, "host-c2")
+	wantPrefix("exec-once prefix="+own, onceID, own)
+
+	// without the option, a command gets the prefix of the namespace
+	_, shared := b.CC(t, "with-filter name=host-b1 exec echo shared-prefix", 1, time.Minute)
+	wantPrefix("exec without the option", shared, "live-shared")
+
+	// the option without a value sends the command without a prefix
+	_, none := b.CC(t, "with-filter name=host-b1 exec prefix= echo no-prefix", 1, time.Minute)
+	wantPrefix("exec prefix=", none, "")
+
+	if got := shownPrefix(); got != "live-shared" {
+		t.Errorf("cc prefix = %q after commands with the option, want live-shared", got)
+	}
+
+	// the prefix names its commands for cc responses
+	text := harness.MustText(t, "cc responses "+own)
+	for _, want := range []string{"own-exec", "own-exec-once"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("cc responses %v does not show the output %q:\n%s", own, want, text)
+		}
+	}
+	for _, other := range []string{"shared-prefix", "no-prefix"} {
+		if strings.Contains(text, other) {
+			t.Errorf("cc responses %v shows %q, the output of a command with another prefix:\n%s", own, other, text)
+		}
+	}
+
+	_, id := b.CC(t, "with-filter name=host-b1 background prefix="+own+" true", 1, time.Minute)
+	wantPrefix("background prefix="+own, id, own)
+
+	// Both programs at the same time: one sets the prefix of the namespace
+	// before each of its commands, the other names a prefix in each command.
+	const rounds = 3
+	var ownIDs []int
+	errs := make(chan error, 2)
+	go func() {
+		var err error
+		for i := 0; i < rounds && err == nil; i++ {
+			if _, err = a.Run(fmt.Sprintf("cc prefix live-shared-%d", i)); err == nil {
+				_, _, err = a.CCTry("with-filter name=host-c3 exec true", 1, 2*time.Minute)
+			}
+		}
+		errs <- err
+	}()
+	go func() {
+		var err error
+		for i := 0; i < rounds && err == nil; i++ {
+			var id int
+			_, id, err = b.CCTry(fmt.Sprintf("with-filter name=host-b1 exec prefix=%v-%d true", own, i), 1, 2*time.Minute)
+			ownIDs = append(ownIDs, id)
+		}
+		errs <- err
+	}()
+	if err := errors.Join(<-errs, <-errs); err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range ownIDs {
+		wantPrefix("exec with a prefix while another connection sets the prefix of the namespace", id, fmt.Sprintf("%v-%d", own, i))
+	}
+
+	// prefixes that cc responses and cc delete could not address
+	before := len(harness.MustTable(t, "cc commands"))
+	for _, bad := range []string{
+		"cc exec prefix=12 true",
+		"cc with-filter name=host-b1 exec-once prefix=all true",
+		"cc prefix 12",
+		"cc prefix all",
+	} {
+		if _, err := b.Run(bad); err == nil {
+			t.Errorf("`%v`: want an error", bad)
+		}
+	}
+	if after := len(harness.MustTable(t, "cc commands")); after != before {
+		t.Errorf("rejected commands posted %d cc commands", after-before)
+	}
+
+	// the prefix names its commands for cc delete
+	b.MustRun(t, "cc delete response "+own)
+	b.MustRun(t, "cc delete command "+own)
+	for _, r := range harness.MustTable(t, "cc commands") {
+		if r["prefix"] == own {
+			t.Errorf("cc command %v still has the prefix %v after cc delete command %v", r["id"], own, own)
+		}
+	}
+	wantPrefix("command with the prefix of the namespace, after the delete", shared, "live-shared")
+	if _, err := b.Run("cc delete command " + own); err == nil || !strings.Contains(err.Error(), "no such prefix: `"+own+"`") {
+		t.Errorf("cc delete command %v again: error = %v, want no such prefix: `%v`", own, err, own)
+	}
+}
+
 //go:embed cc_filter.py
 var ccFilterPy []byte
 
@@ -1014,14 +1141,18 @@ func testCCPythonBinding(t *testing.T) {
 	// the result is the last line; the binding may print warnings before it
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	var result struct {
-		HasCCWithFilter bool           `json:"has_cc_with_filter"`
-		IDs             map[string]int `json:"ids"`
+		HasCCWithFilter    bool           `json:"has_cc_with_filter"`
+		HasCCCommandPrefix bool           `json:"has_cc_command_prefix"`
+		IDs                map[string]int `json:"ids"`
 	}
 	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &result); err != nil {
 		t.Fatalf("cc_filter.py printed %q: %v", out, err)
 	}
 	if !result.HasCCWithFilter {
 		t.Error("has_cc_with_filter() = false, want true")
+	}
+	if !result.HasCCCommandPrefix {
+		t.Error("has_cc_command_prefix() = false, want true")
 	}
 
 	all := ccVMNames(nil)
@@ -1033,6 +1164,7 @@ func testCCPythonBinding(t *testing.T) {
 	}{
 		{"with_filter", []string{first}, "name=" + first},
 		{"with_filter_pairs", lanD, "lan=d && role=server"},
+		{"command_prefix", []string{first}, "name=" + first},
 		{"filtered", []string{first}, "name=" + first},
 		{"other", []string{second}, "name=" + second},
 		{"cleared", all, ""},
@@ -1047,6 +1179,13 @@ func testCCPythonBinding(t *testing.T) {
 		wantResponders(t, tt.key, res, tt.want...)
 		if got := harness.CCCommandFilter(t, id); got != tt.filter {
 			t.Errorf("%v: cc commands shows filter %q for command %d, want %q", tt.key, got, id, tt.filter)
+		}
+	}
+
+	// the command that named its prefix has it; the others have none
+	for key, want := range map[string]string{"with_filter": "", "command_prefix": "live-python"} {
+		if got := harness.CCCommandPrefix(t, result.IDs[key]); got != want {
+			t.Errorf("%v: cc commands shows prefix %q for command %d, want %q", key, got, result.IDs[key], want)
 		}
 	}
 

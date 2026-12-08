@@ -691,12 +691,22 @@ func TestCCCLIWrapper(t *testing.T) {
 	}
 }
 
+// ccTestDeref shows an optional prefix: the prefix in quotes, or "none".
+func ccTestDeref(prefix *string) string {
+	if prefix == nil {
+		return "none"
+	}
+
+	return strconv.Quote(*prefix)
+}
+
 func TestCCCommandPreProcess(t *testing.T) {
 	tests := []struct {
-		name    string
-		args    []string
-		want    *ron.Command
-		wantErr bool
+		name       string
+		args       []string
+		want       *ron.Command
+		wantPrefix *string
+		wantErr    bool
 	}{
 		{
 			name: "no options",
@@ -742,16 +752,52 @@ func TestCCCommandPreProcess(t *testing.T) {
 			args: []string{"echo", "session=user"},
 			want: &ron.Command{Command: []string{"echo", "session=user"}},
 		},
+		{
+			name:       "prefix",
+			args:       []string{"prefix=foo", "stdout=out", "cat"},
+			want:       &ron.Command{Command: []string{"cat"}, Stdout: "out"},
+			wantPrefix: &[]string{"foo"}[0],
+		},
+		{
+			name:       "empty prefix",
+			args:       []string{"prefix=", "cat"},
+			want:       &ron.Command{Command: []string{"cat"}},
+			wantPrefix: new(string),
+		},
+		{
+			name:       "prefix with an equals sign",
+			args:       []string{"prefix=a=b", "cat"},
+			want:       &ron.Command{Command: []string{"cat"}},
+			wantPrefix: &[]string{"a=b"}[0],
+		},
+		{
+			name:    "numeric prefix",
+			args:    []string{"prefix=3", "cat"},
+			wantErr: true,
+		},
+		{
+			name:    "prefix that names all commands",
+			args:    []string{"prefix=all", "cat"},
+			wantErr: true,
+		},
+		{
+			name: "prefix after the command is an argument",
+			args: []string{"echo", "prefix=foo"},
+			want: &ron.Command{Command: []string{"echo", "prefix=foo"}},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := ccCommandPreProcess(tt.args)
+			got, prefix, err := ccCommandPreProcess(tt.args)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("error = %v, wantErr %v", err, tt.wantErr)
 			}
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("got %+v, want %+v", got, tt.want)
+			}
+			if !reflect.DeepEqual(prefix, tt.wantPrefix) {
+				t.Fatalf("prefix = %v, want %v", ccTestDeref(prefix), ccTestDeref(tt.wantPrefix))
 			}
 		})
 	}
