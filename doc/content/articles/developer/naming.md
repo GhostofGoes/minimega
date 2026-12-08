@@ -1,3 +1,7 @@
+---
+description: The spelling of project names in documentation, such as minimega, miniccc, and vmbetter, which are always lowercase.
+---
+
 # Project Naming Conventions
 
 
@@ -10,7 +14,6 @@ The various components of the project use a specific naming convention: the name
 - minimega
 - miniccc
 - protonuke
-- igor
 - vmbetter
 - powerbot
 
