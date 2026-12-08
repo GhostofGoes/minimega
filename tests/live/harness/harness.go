@@ -379,6 +379,20 @@ func CCCommandFilter(t testing.TB, id int) string {
 	return ""
 }
 
+// CCCommandPrefix returns the prefix that `cc commands` shows for the command
+// with the given ID.
+func CCCommandPrefix(t testing.TB, id int) string {
+	t.Helper()
+	sid := strconv.Itoa(id)
+	for _, r := range MustTable(t, "cc commands") {
+		if r["id"] == sid {
+			return r["prefix"]
+		}
+	}
+	t.Fatalf("cc command %v not found", id)
+	return ""
+}
+
 // sortFilter sorts the terms of a filter as `cc commands` shows it: minimega
 // lists the tags of a filter in no fixed order.
 func sortFilter(s string) string {

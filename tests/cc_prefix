@@ -1,0 +1,37 @@
+# The prefix of the namespace is given to the commands that follow
+cc prefix shared
+cc exec shared-prefix
+cc prefix
+
+# A prefix in the command is the prefix of that command
+cc exec prefix=one exec
+cc exec-once prefix=one exec-once
+cc background prefix=two background
+cc background-once session=user prefix=two background-once
+cc with-filter os=linux exec prefix=three with-filter
+cc exec prefix= no-prefix
+cc exec "prefix=two words" quoted
+
+# The option comes before the command, and only these commands have it
+cc exec echo prefix=argument
+cc recv prefix=file
+
+# The prefix of the namespace is not used and not changed
+cc exec shared-prefix-again
+cc prefix
+.columns id,prefix,filter,command cc commands
+
+# A number or "all" cannot be a prefix
+cc exec prefix=12 hostname
+cc background prefix=all hostname
+cc prefix 12
+cc prefix all
+cc exec prefix=only
+
+# Commands are deleted by prefix
+cc delete command one
+cc delete command nothing
+cc delete response nothing
+cc responses nothing
+.columns id,prefix,command cc commands
+clear cc

@@ -109,6 +109,10 @@ docker exec minimega mm vm info     # in the minimega container, mm is "minimega
   not set or cleared a `cc filter`, such as each `minimega -e`, uses the one
   that any connection set last in the namespace. In a program, name the filter
   in the command: `cc with-filter uuid=<uuid> exec <command>`.
+- **`cc prefix` is one setting for every connection of a namespace.** Another
+  program can change it between two of your commands. In a program, name the
+  prefix in the command: `cc exec prefix=<name> <command>`, then
+  `cc responses <name>`.
 - **`cc auto-update` updates only clients that show `auto-update`** in the
   `capabilities` column of `cc clients`.
 - **One host runs at most 64 Android VMs.**
