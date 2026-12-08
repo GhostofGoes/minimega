@@ -1,0 +1,69 @@
+## # The prefix of the namespace is given to the commands that follow
+## cc prefix shared
+## cc exec shared-prefix
+## cc prefix
+shared
+
+## # A prefix in the command is the prefix of that command
+## cc exec prefix=one exec
+## cc exec-once prefix=one exec-once
+## cc background prefix=two background
+## cc background-once session=user prefix=two background-once
+## cc with-filter os=linux exec prefix=three with-filter
+## cc exec prefix= no-prefix
+## cc exec "prefix=two words" quoted
+
+## # The option comes before the command, and only these commands have it
+## cc exec echo prefix=argument
+## cc recv prefix=file
+
+## # The prefix of the namespace is not used and not changed
+## cc exec shared-prefix-again
+## cc prefix
+shared
+## .columns id,prefix,filter,command cc commands
+id   | prefix    | filter   | command
+1    | shared    |          | [shared-prefix]
+2    | one       |          | [exec]
+3    | one       |          | [exec-once]
+4    | two       |          | [background]
+5    | two       |          | [background-once]
+6    | three     | os=linux | [with-filter]
+7    |           |          | [no-prefix]
+8    | two words |          | [quoted]
+9    | shared    |          | [echo prefix=argument]
+10   | shared    |          | []
+11   | shared    |          | [shared-prefix-again]
+
+## # A number or "all" cannot be a prefix
+## cc exec prefix=12 hostname
+E: invalid prefix `12`: a number names a command ID
+## cc background prefix=all hostname
+E: invalid prefix `all`: all names every command
+## cc prefix 12
+E: invalid prefix `12`: a number names a command ID
+## cc prefix all
+E: invalid prefix `all`: all names every command
+## cc exec prefix=only
+E: missing command
+
+## # Commands are deleted by prefix
+## cc delete command one
+## cc delete command nothing
+E: no such prefix: `nothing`
+## cc delete response nothing
+E: no such prefix: `nothing`
+## cc responses nothing
+E: no such prefix: `nothing`
+## .columns id,prefix,command cc commands
+id   | prefix    | command
+1    | shared    | [shared-prefix]
+4    | two       | [background]
+5    | two       | [background-once]
+6    | three     | [with-filter]
+7    |           | [no-prefix]
+8    | two words | [quoted]
+9    | shared    | [echo prefix=argument]
+10   | shared    | []
+11   | shared    | [shared-prefix-again]
+## clear cc

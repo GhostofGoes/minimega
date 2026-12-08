@@ -216,6 +216,26 @@ namespace use the filter too. Older versions of minimega keep one filter for the
 whole namespace, which any connection can change during the block. Prefer
 `cc_with_filter`, which changes no state.
 
+### Naming the prefix of a command
+
+To group commands under a prefix, name the prefix in the command with the
+`prefix=` option of `cc_exec`, `cc_exec_once`, `cc_background`, and
+`cc_background_once`. `cc_prefix(...)` sets one prefix for the whole namespace,
+which every connection shares, so another program can change it between your
+`cc_prefix` call and your command:
+
+```python
+with minimega.connect() as mm:
+    one = mm.cc_with_filter("uuid=abc")
+    one.cc_exec("prefix=uptime uptime")
+    one.cc_exec("prefix=uptime cat /proc/loadavg")
+    print(mm.cc_responses("uptime"))
+```
+
+A prefix cannot be a number or `all`. Older versions of minimega do not have
+the option and run `prefix=uptime` as the program. `has_cc_command_prefix()`
+reports whether the connected minimega has it.
+
 ### A complete example
 
 This script launches three KVM VMs on one VLAN, prints the name, state, and
