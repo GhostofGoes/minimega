@@ -1,6 +1,8 @@
 package main
 
 import (
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
@@ -52,5 +54,44 @@ func TestVMConfigParseFailureKeepsExistingConfig(t *testing.T) {
 		if n := tc.got(); n != 1 {
 			t.Errorf("vm config %s: %d entries after failed parse, want the existing 1", tc.name, n)
 		}
+	}
+}
+
+// Bug: a second try to destroy a namespace, after one that failed, ended
+// minimega: "close of closed channel".
+func TestNamespaceDestroyAfterError(t *testing.T) {
+	fakeHostTaps(t)
+
+	originalIOMBase := *f_iomBase
+	*f_iomBase = filepath.Join(*f_base, "files")
+	t.Cleanup(func() { *f_iomBase = originalIOMBase })
+
+	ns := NewNamespace(DefaultNamespace)
+
+	br, err := getBridge(DefaultBridge)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tap, err := tapCreate(ns, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := br.CreateMirror("", tap, ns.Name); err != nil {
+		t.Fatal(err)
+	}
+
+	// the mirror of the tap blocks its delete
+	t.Setenv("FAKE_TOOLS_FAIL", "remove bridge "+DefaultBridge+" mirrors")
+	if err := ns.Destroy(); err == nil || !strings.Contains(err.Error(), tap) {
+		t.Fatalf("first Destroy = %v, want an error for %v", err, tap)
+	}
+
+	t.Setenv("FAKE_TOOLS_FAIL", "")
+	if err := ns.Destroy(); err != nil {
+		t.Errorf("second Destroy: %v", err)
+	}
+	if len(ns.Taps) != 0 {
+		t.Errorf("taps after the second Destroy = %v, want none", ns.Taps)
 	}
 }

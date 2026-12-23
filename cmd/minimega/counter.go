@@ -4,9 +4,12 @@
 
 package main
 
+import "sync"
+
 type Counter struct {
 	vals chan int
 	done chan bool
+	stop sync.Once
 }
 
 // NewCounter creates a channel of IDs and a goroutine to populate the channel
@@ -39,8 +42,7 @@ func (c *Counter) Next() int {
 	return <-c.vals
 }
 
-// Stop terminates a counter. Should only be called once otherwise it will
-// cause a panic.
+// Stop terminates a counter. Later calls do nothing.
 func (c *Counter) Stop() {
-	close(c.done)
+	c.stop.Do(func() { close(c.done) })
 }
