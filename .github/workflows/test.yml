@@ -32,7 +32,7 @@ jobs:
       - name: Install Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libpcap-dev qemu-utils
+          sudo apt-get install -y build-essential libpcap-dev qemu-utils qemu-system-x86
 
       - name: Setup Go
         uses: actions/setup-go@v7.0.0
@@ -64,6 +64,15 @@ jobs:
           # a skipped test, or no test that matches, also exits with 0
           if grep -E '^ *--- SKIP' "$RUNNER_TEMP/container.log"; then exit 1; fi
           grep -q '^--- PASS: TestCgroupUnified ' "$RUNNER_TEMP/container.log"
+
+      # These tests mount a small tmpfs to fill a real file system, so they
+      # need root and skip in "Run tests".
+      - name: Run root-only tests
+        shell: bash
+        run: |
+          sudo env "PATH=$PATH" GOCACHE=/tmp/root-gocache GOMODCACHE="$(go env GOMODCACHE)" \
+            go test -count=1 -v -run '^TestTransferNoSpaceTmpfs$' ./internal/iomeshage | tee root-tests.log
+          grep -q -- '--- PASS: TestTransferNoSpaceTmpfs' root-tests.log
 
       # annotate_only needs no checks: write, so it also works for fork pull requests.
       - name: Report test results

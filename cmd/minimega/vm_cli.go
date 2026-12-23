@@ -149,7 +149,9 @@ example:
 
 If queueing is enabled (see "ns"), VMs will be queued for launching until "vm
 launch" is called with no additional arguments. This allows the scheduler to
-better allocate resources across the cluster.
+better allocate resources across the cluster. With queueing, minimega checks
+the names and UUIDs of the queued VMs against the VMs in the namespace when the
+queue launches.
 
 Android VMs use host-side emulator console/ADB port pairs. minimega currently
 uses 64 valid port pairs per host, so each host can run at most 64 Android VMs
@@ -378,6 +380,37 @@ and a JSON string, and returns the JSON encoded response. For example:
 		Call:    wrapVMTargetCLI(cliVMQmp),
 		Suggest: wrapVMSuggest(VM_ANY_STATE, false),
 	},
+	{ // vm hmp
+		HelpShort: "run a human monitor (HMP) command",
+		HelpLong: `
+Run one human monitor (HMP) command on a KVM VM through the QMP command
+human-monitor-command, and return the output. vm hmp takes two arguments, a VM
+name and an HMP command. For example:
+
+	vm hmp foo "info status"
+	VM status: paused (prelaunch)
+
+Each vm hmp command is stateless. HMP commands that depend on earlier commands
+do not work. HMP commands that prompt for input do not work.
+
+HMP command names, arguments, and output are not stable across QEMU versions.
+For automation, use vm qmp.
+
+vm hmp uses the one QMP connection of the VM. A long HMP command delays other
+operations on that VM.
+
+HMP reports most errors as normal output text, not as command errors.
+
+minimega expands $name in the HMP command as an environment variable. To send
+a $ to QEMU, for example in a register name, put .preprocess false first:
+
+	.preprocess false vm hmp foo "x/10i $eip"`,
+		Patterns: []string{
+			"vm hmp <vm name> <hmp command>",
+		},
+		Call:    wrapVMTargetCLI(cliVMHmp),
+		Suggest: wrapVMSuggest(VM_ANY_STATE, false),
+	},
 	{ // vm serial
 		HelpShort: "read a bounded snapshot from a VM serial port",
 		HelpLong: `
@@ -484,6 +517,25 @@ status of in-flight migrations by invoking vm migrate with no arguments.`,
 		},
 		Call:    wrapVMTargetCLI(cliVMSave),
 		Suggest: wrapVMSuggest(VM_ANY_STATE, false),
+	},
+	{ // vm shutdown
+		HelpShort: "ask the guest of running VMs to shut down",
+		HelpLong: `
+Ask the guest of one or more running VMs to shut down. See "vm start" for a
+full description of allowable targets.
+
+The command returns immediately. The guest decides when to power off or
+reboot, and it can ignore the request. Use "vm info" to see the VM state.
+
+For KVM VMs, minimega sends the QMP command system_powerdown, which is an ACPI
+power button event.
+
+Other VM types do not support vm shutdown.`,
+		Patterns: []string{
+			"vm shutdown <vm target>",
+		},
+		Call:    wrapVMTargetCLI(cliVMShutdown),
+		Suggest: wrapVMSuggest(VM_RUNNING, true),
 	},
 	{ // vm cdrom
 		HelpShort: "eject or change an active VM's cdrom",
@@ -810,17 +862,23 @@ func cliVMLaunch(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		warnings, err := ns.Queue(c.StringArgs["name"], vmType, vmConfig)
 		done()
 
-		resp.Response = strings.Join(warnings, "\n")
-
 		if err == nil && !ns.QueueVMs {
 			// no error queueing and user has disabled queueing -- launch now!
-			return ns.Schedule(false)
+			// Queue gave the warnings for the names of this command.
+			warnings, err = ns.scheduleResponse(false, warnings)
 		}
+
+		resp.Response = strings.Join(warnings, "\n")
 
 		return err
 	}
 
-	return ns.Schedule(false)
+	// With queueing, the names in the queue were not compared with the VMs in
+	// the namespace: the warnings for them come now.
+	warnings, err := ns.scheduleResponse(false, nil)
+	resp.Response = strings.Join(warnings, "\n")
+
+	return err
 }
 
 func cliVMQmp(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
@@ -840,6 +898,21 @@ func cliVMQmp(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
 	}
 
 	resp.Response = out
+	return nil
+}
+
+func cliVMHmp(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	vm, err := ns.FindKvmVM(c.StringArgs["vm"])
+	if err != nil {
+		return err
+	}
+
+	out, err := vm.HMP(c.StringArgs["hmp"])
+	if err != nil {
+		return err
+	}
+
+	resp.Response = strings.ReplaceAll(out, "\r\n", "\n")
 	return nil
 }
 
@@ -1030,6 +1103,33 @@ func cliVMSave(ns *Namespace, c *minicli.Command, resp *minicli.Response) error 
 	log.Info("Saving state to file %s", state_name)
 
 	return vm.Migrate(state_name)
+}
+
+// vmShutdown asks the guest of vm to shut down.
+func vmShutdown(vm VM) error {
+	switch vm := vm.(type) {
+	case *KvmVM:
+		return vm.Shutdown()
+	}
+
+	return fmt.Errorf("vm shutdown is not supported for %v VMs", vm.GetType())
+}
+
+func cliVMShutdown(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {
+	return ns.VMs.Apply(c.StringArgs["vm"], func(vm VM, wild bool) (bool, error) {
+		if wild {
+			switch vm.(type) {
+			case *KvmVM:
+			default:
+				return false, nil
+			}
+			if vm.GetState() != VM_RUNNING {
+				return false, nil
+			}
+		}
+
+		return true, vmShutdown(vm)
+	})
 }
 
 func cliVMHotplug(ns *Namespace, c *minicli.Command, resp *minicli.Response) error {

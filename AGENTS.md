@@ -64,17 +64,19 @@ diff -u tests/vm_uuid.want tests/vm_uuid.got
   Compare the files yourself. Read a `.got` file before you make it the
   `.want` file.
 
-The live tests boot KVM topologies from a minimega Docker image. They also
-need Docker, Go, `/dev/kvm`, and the `openvswitch` kernel module:
+The live tests boot KVM topologies from the minimega and miniweb Docker images.
+They also need Docker, Go, `/dev/kvm`, and the `openvswitch` kernel module:
 
 ```bash
+docker build --target minimega -t minimega:dev -f docker/Dockerfile .
+docker build --target miniweb -t miniweb:dev -f docker/Dockerfile .
 sudo LIVE_PULL=0 tests/live/run.sh minimega:dev
 go vet -tags live ./tests/live/...
 ```
 
 Keep `topology.mm` and `topology_test.go` of each group in `tests/live/` in
 sync. Add a live test when a change affects VM lifecycle, networking,
-minirouter, miniccc, or container behavior.
+minirouter, miniccc, container, or pipe behavior.
 
 ## Generated files
 

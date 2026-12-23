@@ -13,24 +13,28 @@ are. These tests sit on top and need a Linux host with KVM.
 ```mermaid
 flowchart LR
   subgraph CI["GitHub Actions"]
-    D["Docker workflow<br/>build + push image (master)"] --> L["Live Tests workflow<br/>(live.yml; builds the image on pull requests)"]
+    D["Docker workflow<br/>build + push images (master)"] --> L["Live Tests workflow<br/>(live.yml; builds the images on pull requests)"]
   end
   L --> R["tests/live/run.sh"]
-  R -->|1. pull or local build| I[("minimega image")]
+  R -->|1. pull or local build| I[("minimega and miniweb images")]
   R -->|2. build guest in image| G["live.kernel + live.initrd"]
-  R -->|3. docker run| C["minimega container<br/>OVS · miniweb · minimega"]
+  R -->|3. docker run| C["minimega container<br/>OVS · minimega"]
+  R -->|3. docker run| W["miniweb container<br/>network of the minimega container"]
+  W --> C
   R -->|4. mm read topology.mm| C
   R -->|5. go test -tags live| T["Go tests (one group)<br/>pkg/miniclient over /tmp/minimega/minimega"]
   T --> C
   C --> V["23 KVM VMs · 5 VLANs"]
 ```
 
-1. **Image** — on master, CI tests the exact image the Docker workflow just
-   pushed (its immutable short-SHA tag). A pull request cannot push, so the
-   live job builds the pull request's code from `docker/Dockerfile` and tests
-   that image in the same job. Run by hand (`gh workflow run live.yml --ref
+1. **Image** — on master, CI tests the exact minimega and miniweb images the
+   Docker workflow just pushed (their immutable short-SHA tags). A pull request
+   cannot push, so the live job builds both targets of the pull request's code
+   from `docker/Dockerfile` and tests those images in the same job. Run by hand (`gh workflow run live.yml --ref
    <branch>`, also on a fork) the workflow builds the dispatched branch the
-   same way; its optional `image` input tests an existing image instead.
+   same way; its optional `image` input tests an existing image instead, and
+   `miniweb-image` (default: `image` with the name `miniweb`) sets the miniweb
+   image.
 2. **Guest image** — `run.sh` runs the `vmbetter` shipped *in that image*
    (in a privileged container with `debootstrap`) on `image/live.conf`: a
    Debian bookworm kernel plus a busybox initramfs with `bird`, `dnsmasq`, and
@@ -44,8 +48,10 @@ flowchart LR
    `image/`, `run.sh`, or the `vmbetter` source changes. With a cached guest,
    `run.sh` replaces `miniccc`, `minirouter`, and `protonuke` in the initrd
    with the ones in the image under test (`LIVE_GUEST_AGENTS=1`).
-3. **Deployment** — the container starts with the flags from
-   `docker/README.md` (privileged, `/dev`, `/lib/modules`, `/tmp/minimega`).
+3. **Deployment** — the containers start with the flags from
+   `docker/README.md`: minimega is privileged with `/dev`, `/lib/modules`, and
+   `/tmp/minimega`, and miniweb shares its network namespace and
+   `/tmp/minimega`.
 4. **Topology** — the group's `topology.mm` is loaded with `mm read`, exercising the CLI
    and script path used by people and FIREWHEEL.
 5. **Tests** — the group's Go tests (`//go:build live`) talk to the bind-mounted socket
@@ -63,11 +69,12 @@ tests/live/
   run.sh        run one group against a Docker image
   stop.sh       check that containers stop with minimega (Docker, systemd)
   image/        vmbetter config (live.conf) and overlay for the guest kernel and initramfs
-  harness/      package harness: shared helpers (socket client, cc, polling,
-                artifact parsers) and their offline unit tests
+  harness/      package harness: shared helpers (socket client, cc, pipes,
+                polling, artifact parsers) and their offline unit tests
   core/         the 23-VM test group: topology.mm, topology_test.go, live_test.go,
                 vnc_test.go
   containers/   the container test group (5 containers and 1 KVM VM), same files
+  mesh/         two-node mesh group: setup.sh (peer container), topology.mm, mesh_test.go
 ```
 
 Each test group is a sub-folder holding its `topology.mm` and the Go tests
@@ -126,7 +133,7 @@ flowchart TB
 | lan-a | `host-a1..a5` | dynamic leases, range launch (`host-a[2-5]`), `serial-ports`, `virtio-ports`, `colocate`, host tap |
 | lan-b | `host-b1..b5` | static MACs, `e1000` vs `virtio-net-pci`, `vcpus`/`cores` |
 | lan-c | `host-c1..c5` | `disk create`, virtio/IDE disks, cache mode, snapshot isolation, `qemu-append`, `machine q35`, `usb-use-xhci`, `vga cirrus` |
-| lan-d | `host-d1..d5` | firewall target, `backchannel false`, dual-homed NICs, fixed `uuid` |
+| lan-d | `host-d1..d5` | firewall target, fixed `vnc-port`, `backchannel false`, dual-homed NICs, fixed `uuid` |
 | lan-e | `host-e1` | static lease from rtr-ab relayed by rtr-cd (`router dhcp ... relay`, `netmask`) |
 
 Every VM shares one saved configuration (`vm config save live-base`), launches
@@ -144,16 +151,21 @@ phases (screenshots, QMP, serial, ...) still run.
 |---|---|
 | Control plane | `version`, `check`, `host`, `namespace`, `ns hosts/queue/queueing`, `vm info` and `vm info summary` (columns, unique IDs, UUIDs, PIDs, taps and MACs, uptime, one value per NIC, `.columns` and `.filter`), `vlans`, `bridge` + OVS port/VLAN tags, `file list`, `-hashfiles` (no hash mid-copy, bounded CPU while copying, appends, renames, new directories), `disk info/snapshot` |
 | miniweb | every UI page with and without a namespace prefix and the assets they load, `/vms/info.json` and `/vms/top.json` against `vm info`, `hosts`/`vlans`/`namespaces`/`files` JSON, file download, screenshots (PNG, `size`, `base64`), the noVNC page and its websocket's RFB greeting, `POST /vm/<name>/stop` and `start`, the console left disabled, and unknown and cleared namespaces that stay absent |
+| Pipes | `minimega -pipe` (exits 0 with its lines in the pipe, no command socket errors in the minimega log), `pipe` writes, modes and vias, clients attached over the socket (each reads what the others write, not its own lines), `plumb` through a process and its teardown |
 | Boot | all 23 VMs `RUNNING`, 22 miniccc clients, `cc_active` true for exactly the VMs in `cc clients`, every expected address learned from tap snooping |
-| Command and control | `cc exec` (one, all, tag and column filters), `cc exitcode`, `cc send`/`recv`, `cc background`, `cc process list/kill`, `cc responses`, `cc delete`, `cc clients` against `vm info`, `cc filter` by UUID, hostname, IP, CIDR, MAC, `vm info` column and tag, `cc commands`, `cc prefix`, `cc responses` and `cc delete` by prefix, stderr, a missing command, long output, multi-part `cc send`/`recv` with file modes, tags set in the guest with `miniccc -tag`, `cc tunnel`, named pipe ordering (`pipe` and `miniccc -pipe` into a VM reader) |
+| Command and control | `cc exec` (one, all, tag and column filters), `cc exitcode`, `cc send`/`recv`, `cc background`, `cc process list/kill`, `cc responses`, `cc delete`, `cc clients` against `vm info`, `cc filter` by UUID, hostname, IP, CIDR, MAC, `vm info` column and tag, `cc commands`, `cc prefix`, `cc responses` and `cc delete` by prefix, stderr, a missing command, long output, multi-part `cc send`/`recv` with file modes, tags set in the guest with `miniccc -tag`, `cc tunnel`, named pipe ordering (`pipe` and `miniccc -pipe` into a VM reader), pipes from a guest (`miniccc -pipe` both ways, `cc exec stdout=<pipe>`) |
 | Guest view of config | SMBIOS serial from `qemu-append`, VM UUID, disk sizes per interface, snapshot isolation, Q35 vs i440FX, xHCI, SMP, NIC driver and MAC, dual-homed addressing, router addresses on the right NIC despite GRE fallback devices |
-| Networking | DHCP relay (lease, netmask, gateway, DNS, reachability), same-LAN ping, OSPF routes, cross-router ping and traceroute, no-cc host reachable, DNS, custom dnsmasq lines (wildcard `address=`, `cname=`, `clear router dnsmasq`), HTTP to protonuke, firewall drop vs control, host tap (both directions), QoS delay and loss, `capture pcap` |
-| VM operations | `vm screenshot` (std and cirrus), `vm serial`, `vm qmp`, `vm tag` + tag filter, `vm top`, `vm stop/start`, `cc_active` while a client connects, expires on a paused VM, reconnects, and disconnects at `vm kill`, `vm net disconnect/connect`, `vm hotplug add/remove`, `vm save`, VM names that `vm launch` accepts or rejects, `vm kill` + `vm flush` + `vm config clone` + queued relaunch |
+| Networking | DHCP relay (lease, netmask, gateway, DNS, reachability), same-LAN ping, OSPF routes, cross-router ping and traceroute, no-cc host reachable, DNS, custom dnsmasq lines (wildcard `address=`, `cname=`, `clear router dnsmasq`), HTTP to protonuke, firewall drop vs control, host tap (both directions), `tap create`/`tap delete` with addresses and a failing address, QoS delay, loss, and rate with delay, `capture pcap` |
+| VM operations | `vm screenshot` (std and cirrus), `vm serial`, `vm qmp`, `vm hmp`, `vm tag` + tag filter, `vm top`, `vm stop/start`, `cc_active` while a client connects, expires on a paused VM, reconnects, and disconnects at `vm kill`, `vm net disconnect/connect`, `vm hotplug add/remove`, `vm save`, VM names that `vm launch` accepts or rejects, `vm kill` + `vm flush` + `vm config clone` + queued relaunch, restore after `vm save` + `vm flush` from `vm config state` and the saved disk (same UUID and MAC, a file in the guest tmpfs is still there, and a block written to the disk before the save reads back), `vnc-port` (RFB banner, range, Android, and same- and cross-namespace duplicate rejection, rebind after restart) |
 | Tools | `passwordify` on the guest initrd: a VM booted from it accepts the new root password and has the installed keys |
 | VNC | the RFB handshake and a frame through miniweb and the VNC shim, `vnc record fb` decoded, keys typed on the `host-d3` console with QEMU extended key events, `vnc record kb` + `vnc play`, paste as keys, `vnc type`, `vnc inject` (key and `LoadFile`, with and without a playback), `vm kill` while recording and playing (entries stop, files close) |
+| File transfer | a second minimega node in its own network namespace joins the mesh: `vm launch` pulls the guest kernel and initrd over iomeshage, `mesh send <peer> file get` of a file that fits once but not twice arrives intact, and one larger than the disk fails with a no space error and leaves nothing behind |
+| Optimizations | `optimize hugepages`: an extra VM runs with `-mem-path` and uses host hugepages, and a VM with memory that is not a multiple of 2 MiB fails to launch (skipped unless `LIVE_HUGEPAGES` is set) |
+| Untrusted cc clients | a `cc rtunnel` from a guest to miniweb on the host; then a client that is not miniccc, connected through `cc listen` as a VM with no guest and the strict cc policy: files stay in the client's response folder, file requests stay in the files directory, a heartbeat with the UUID of another VM changes only the client's own VM, a tunnel request with no `cc rtunnel` is refused, and messages without a payload or with a bad UUID close the connection and do not stop minimega |
 | Teardown | `clear namespace` removes VMs, QEMU processes, and OVS ports; miniweb does not recreate the cleared namespace; the default namespace stays listed after `clear namespace minimega` |
 
-Out of scope: Android, bare-metal VMs, and multi-node meshes.
+Out of scope: Android, bare-metal VMs, and multi-node meshes
+(beyond the two-node mesh in the file transfer phase).
 
 ## Containers group
 
@@ -211,17 +223,32 @@ sudo tests/live/stop.sh docker-host-cgroupns minimega:dev
 sudo tests/live/stop.sh systemd
 ```
 
+## Mesh group
+
+`LIVE_GROUP=mesh` covers a namespace that spans two minimega nodes. Its
+`setup.sh`, which `run.sh` sources once minimega is up, starts a second
+container from the same image (`minimega-peer`, with its own base directory
+`${LIVE_MM_BASE}/peer`), joins it to the mesh, and packs the guest initramfs
+into `live/containerfs.tar.gz` on the first node only. `topology.mm` then
+launches four containers with `vm config filesystem tar:live/containerfs.tar.gz`,
+two scheduled on each node, and `mesh_test.go` checks the mesh, the placement,
+that the peer fetched and extracted the tarball itself, and that every
+container runs. The group launches no KVM VMs, but `run.sh` still builds the
+guest image (the containers' filesystem comes from its initramfs), and the host
+must support minimega containers.
+
 ## Running locally
 
 Needs Linux, root, Docker, `/dev/kvm`, the `openvswitch` kernel module, and Go.
 The containers group also needs `cpio` and `gzip`.
 
 ```bash
-# test the image CI publishes for master
+# test the images CI publishes for master (miniweb: ghcr.io/sandia-minimega/miniweb:master)
 sudo tests/live/run.sh ghcr.io/sandia-minimega/minimega:master
 
-# test a local build
-docker build -t minimega:dev -f docker/Dockerfile .
+# test a local build (miniweb: miniweb:dev)
+docker build --target minimega -t minimega:dev -f docker/Dockerfile .
+docker build --target miniweb -t miniweb:dev -f docker/Dockerfile .
 sudo LIVE_PULL=0 tests/live/run.sh minimega:dev
 
 # run a subset and keep the experiment up to poke at it
@@ -233,7 +260,10 @@ docker exec minimega mm namespace live vm info
 sudo LIVE_PULL=0 LIVE_GROUP=containers tests/live/run.sh minimega:dev
 ```
 
-`run.sh` refuses to replace an existing `minimega` container, or to delete a
+`run.sh` uses the minimega image with the name `miniweb` as the miniweb image;
+set `LIVE_MINIWEB_IMAGE` to use a different one. A minimega image that is given
+by digest (`@sha256:...`) always needs `LIVE_MINIWEB_IMAGE`.
+`run.sh` refuses to replace an existing `minimega` or `minimega-miniweb` container, or to delete a
 non-empty `/tmp/minimega` (`LIVE_MM_BASE`), unless `LIVE_FORCE=1` is set, and
 always refuses a base directory that is not an absolute, normalized path at
 least two levels deep or that is a home or system directory; a finished run removes both
@@ -242,6 +272,19 @@ the group in `tests/live/<name>`. Results land in
 `./live-artifacts`: the test log, a Markdown summary, minimega and container
 logs, diagnostics (`vm info`, routers, OVS), cc responses, screenshots, and a
 pcap.
+
+The `Hugepages` phase runs only when `LIVE_HUGEPAGES` is the number of 2 MiB
+hugepages that the host reserved. If `LIVE_HUGEPAGES` is unset or 0, the phase
+is skipped. A value below 192 makes the phase fail. CI reserves 320:
+
+```bash
+echo 320 | sudo tee /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+sudo LIVE_PULL=0 LIVE_HUGEPAGES=320 tests/live/run.sh minimega:dev
+```
+
+The phase uses `/dev/hugepages` in the container when it is a hugetlbfs mount
+with 2 MiB pages. Otherwise, it mounts a hugetlbfs in the container and removes
+it at the end. If this mount fails, the phase fails.
 
 ### Without x86 KVM (e.g. an arm64 host)
 
@@ -265,7 +308,14 @@ slower.
   adding it to the list in `TestLive` with the phases it needs. Use
   `harness.CCOK`/`harness.CCEventually` for guest commands and
   `harness.Eventually` for anything asynchronous.
+- To test what the cc server does with input that miniccc never sends, connect
+  with `harness.DialRonPeer` (see `core/cc_untrusted_test.go`). `run.sh`
+  publishes port 9002 of the container on `127.0.0.1` for this
+  (`LIVE_CC_ADDR`).
 - If you change `core/topology.mm`, update `core/topology_test.go` to match.
+- A group that needs more than the one container can add a `setup.sh`, which
+  `run.sh` sources (with its variables and helpers) before loading
+  `topology.mm`; define `group_cleanup` there to remove what it started.
 - Add a group by creating `tests/live/<name>/` with a `topology.mm` and
   `//go:build live` tests in `package <name>` that import
   `github.com/sandia-minimega/minimega/v2/tests/live/harness`. Call

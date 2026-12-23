@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
 	"github.com/sandia-minimega/minimega/v2/internal/vlans"
@@ -59,36 +61,77 @@ func TestHostTapRecoveryKeepsNamespace(t *testing.T) {
 // TestMirrorDeleteAllContinues checks that deleting all the mirrors of a
 // namespace tries each mirror after an error.
 func TestMirrorDeleteAllContinues(t *testing.T) {
-	ns := &Namespace{Mirrors: map[string]bool{"mm_test_gone1": true, "mm_test_gone2": true}}
+	fakeHostTaps(t)
+	ns := testTapNamespace()
 
-	err := mirrorDelete(ns, Wildcard)
-	if err == nil || !strings.Contains(err.Error(), "mm_test_gone1") || !strings.Contains(err.Error(), "mm_test_gone2") {
-		t.Errorf("mirrorDelete(all) = %v, want an error for each mirror", err)
+	br, err := getBridge(DefaultBridge)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var taps []string
+	for range 2 {
+		tap, err := tapCreate(ns, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := br.CreateMirror("", tap, ns.Name); err != nil {
+			t.Fatal(err)
+		}
+		ns.Mirrors[tap] = true
+		taps = append(taps, tap)
+	}
+
+	// the delete of each mirror fails
+	t.Setenv("FAKE_TOOLS_FAIL", "remove bridge "+DefaultBridge+" mirrors")
+
+	err = mirrorDelete(ns, Wildcard)
+	for _, tap := range taps {
+		if err == nil || !strings.Contains(err.Error(), tap) {
+			t.Errorf("mirrorDelete(all) = %v, want an error for %v", err, tap)
+		}
 	}
 }
 
 // TestHostTapDeleteAllContinues checks that deleting all the host taps of a
 // namespace tries each tap after an error and rewrites the taps file.
 func TestHostTapDeleteAllContinues(t *testing.T) {
-	originalBase := *f_base
-	*f_base = t.TempDir()
-	t.Cleanup(func() { *f_base = originalBase })
+	fakeHostTaps(t)
+	ns := testTapNamespace()
 
-	tapsFile := filepath.Join(*f_base, "taps")
-	if err := os.WriteFile(tapsFile, []byte("Bridge Tap VLAN Namespace\nmega_bridge mm_test_gone1 lan owner\n"), 0o600); err != nil {
+	br, err := getBridge(DefaultBridge)
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	ns := &Namespace{Taps: map[string]bool{"mm_test_gone1": true, "mm_test_gone2": true}}
-
-	err := hostTapDelete(ns, Wildcard)
-	if err == nil || !strings.Contains(err.Error(), "mm_test_gone1") || !strings.Contains(err.Error(), "mm_test_gone2") {
-		t.Errorf("hostTapDelete(all) = %v, want an error for each tap", err)
+	var taps []string
+	for range 2 {
+		tap, err := tapCreate(ns, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := br.CreateMirror("", tap, ns.Name); err != nil {
+			t.Fatal(err)
+		}
+		taps = append(taps, tap)
 	}
 
-	if got, err := os.ReadFile(tapsFile); err != nil {
+	stale := "Bridge Tap VLAN Namespace\nmega_bridge mm_test_gone1 lan owner\n"
+	if err := os.WriteFile(filepath.Join(*f_base, "taps"), []byte(stale), 0o600); err != nil {
 		t.Fatal(err)
-	} else if string(got) != hostTapInfo() {
+	}
+
+	// the mirror of each tap blocks its delete
+	t.Setenv("FAKE_TOOLS_FAIL", "remove bridge "+DefaultBridge+" mirrors")
+
+	err = hostTapDelete(ns, Wildcard)
+	for _, tap := range taps {
+		if err == nil || !strings.Contains(err.Error(), tap) {
+			t.Errorf("hostTapDelete(all) = %v, want an error for %v", err, tap)
+		}
+	}
+
+	if got := tapsFile(t); got != hostTapInfo() {
 		t.Errorf("taps file = %q, want %q", got, hostTapInfo())
 	}
 }
@@ -122,5 +165,105 @@ func TestAdoptMirrors(t *testing.T) {
 
 	if !nss["exp"].Mirrors["mega_tap2"] || !nss["other"].Mirrors["mega_tap3"] || len(nss["exp"].Mirrors) != 1 {
 		t.Errorf("namespace mirrors: exp %v, other %v", nss["exp"].Mirrors, nss["other"].Mirrors)
+	}
+}
+
+func TestBridgeFileWriter(t *testing.T) {
+	var mu sync.Mutex
+	var writes int
+	current := map[string]bool{}
+
+	w := &bridgeFileWriter{
+		delay: 50 * time.Millisecond,
+		write: func() map[string]bool {
+			mu.Lock()
+			defer mu.Unlock()
+			writes++
+			names := map[string]bool{}
+			for k := range current {
+				names[k] = true
+			}
+			return names
+		},
+	}
+	setBridges := func(names ...string) {
+		mu.Lock()
+		defer mu.Unlock()
+		current = map[string]bool{}
+		for _, n := range names {
+			current[n] = true
+		}
+	}
+	got := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return writes
+	}
+	waitWrites := func(n int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for got() < n {
+			if time.Now().After(deadline) {
+				t.Fatalf("writes = %d, want %d", got(), n)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	// A new bridge writes the file before update returns.
+	setBridges("a")
+	w.update("a")
+	if n := got(); n != 1 {
+		t.Fatalf("writes after a new bridge = %d, want 1", n)
+	}
+
+	// Other uses write the file one time after the delay.
+	for i := 0; i < 10; i++ {
+		w.update("a")
+	}
+	if n := got(); n != 1 {
+		t.Errorf("writes before the delay = %d, want 1", n)
+	}
+	waitWrites(2)
+	time.Sleep(100 * time.Millisecond)
+	if n := got(); n != 2 {
+		t.Errorf("writes after the delay = %d, want 2", n)
+	}
+
+	// A second bridge writes at once, and cancels the pending write.
+	w.update("a")
+	setBridges("a", "b")
+	w.update("b")
+	if n := got(); n != 3 {
+		t.Errorf("writes after a second bridge = %d, want 3", n)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := got(); n != 3 {
+		t.Errorf("writes after the canceled delay = %d, want 3", n)
+	}
+
+	// A bridge that the last write did not include writes at once.
+	setBridges("a")
+	w.update("a")
+	waitWrites(4)
+	setBridges("a", "b")
+	w.update("b")
+	if n := got(); n != 5 {
+		t.Errorf("writes after b came back = %d, want 5", n)
+	}
+
+	// reset cancels a pending write and forgets the bridges.
+	w.update("a")
+	var ran bool
+	if err := w.reset(func() error { ran = true; return nil }); err != nil || !ran {
+		t.Errorf("reset() = %v, ran %v", err, ran)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := got(); n != 5 {
+		t.Errorf("writes after reset = %d, want 5", n)
+	}
+	w.update("a")
+	if n := got(); n != 6 {
+		t.Errorf("writes after reset and a use = %d, want 6", n)
 	}
 }

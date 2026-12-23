@@ -21,6 +21,9 @@ import (
 type Bridges struct {
 	Default string // Default bridge name when one isn't specified
 
+	// NoSnoop disables learning tap IPs from ARP and NDP on new bridges
+	NoSnoop bool
+
 	tapChan  chan string
 	bondChan chan string
 
@@ -138,15 +141,17 @@ func (b Bridges) newBridge(name string) error {
 		}
 	}
 
-	if br.handle, err = pcap.OpenLive(br.Name, 1600, true, time.Second); err != nil {
-		goto cleanup
-	}
+	if !b.NoSnoop {
+		if br.handle, err = pcap.OpenLive(br.Name, 1600, true, time.Second); err != nil {
+			goto cleanup
+		}
 
-	if err = br.handle.SetBPFFilter(snoopBPF); err != nil {
-		goto cleanup
-	}
+		if err = br.handle.SetBPFFilter(snoopBPF); err != nil {
+			goto cleanup
+		}
 
-	go br.snooper()
+		go br.snooper()
+	}
 
 	// No errors... bridge ready for use
 	b.bridges[br.Name] = br
@@ -242,8 +247,10 @@ func (b Bridges) GetExisting(name string) (*Bridge, error) {
 	}
 
 	// a bridge that a failed destroy left is not managed any more
-	if br, ok := b.Lookup(name); (!ok || br.destroyed()) && !ovsBridgeExists(name) {
-		return nil, fmt.Errorf("bridge %q does not exist", name)
+	if br, ok := b.Lookup(name); !ok || br.destroyed() {
+		if exists, err := ovsBridgeExists(name); err != nil || !exists {
+			return nil, fmt.Errorf("bridge %q does not exist", name)
+		}
 	}
 
 	return b.Get(name)
@@ -416,4 +423,19 @@ func (b Bridges) FindTap(t string) (Tap, error) {
 	}
 
 	return Tap{}, errors.New("unknown tap")
+}
+
+// FindMirror finds the bridge that has a mirror to the tap with the specified
+// name. The mirror stays on its bridge when the tap is removed.
+func (b Bridges) FindMirror(name string) (*Bridge, bool) {
+	bridgeLock.Lock()
+	defer bridgeLock.Unlock()
+
+	for _, br := range b.bridges {
+		if br.mirrors[name] {
+			return br, true
+		}
+	}
+
+	return nil, false
 }
