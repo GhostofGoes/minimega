@@ -84,7 +84,7 @@ func getBridge(b string) (*bridge.Bridge, error) {
 		return nil, err
 	}
 
-	mustWrite(filepath.Join(*f_base, "bridges"), bridgeInfo())
+	saveFile(filepath.Join(*f_base, "bridges"), bridgeInfo())
 
 	return br, nil
 }
@@ -97,7 +97,7 @@ func getExistingBridge(b string) (*bridge.Bridge, error) {
 		return nil, err
 	}
 
-	mustWrite(filepath.Join(*f_base, "bridges"), bridgeInfo())
+	saveFile(filepath.Join(*f_base, "bridges"), bridgeInfo())
 
 	return br, nil
 }
@@ -123,7 +123,7 @@ func bridgeInfo() string {
 
 // writeHostTaps updates the host taps state file on disk.
 func writeHostTaps() {
-	mustWrite(filepath.Join(*f_base, "taps"), hostTapInfo())
+	saveFile(filepath.Join(*f_base, "taps"), hostTapInfo())
 }
 
 // hostTapCreate creates a host tap based on the supplied arguments.

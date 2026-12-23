@@ -930,7 +930,7 @@ func (vm *BaseVM) setState(s VMState) {
 	log.Debug("updating vm %v state: %v -> %v", vm.ID, vm.State, s)
 	vm.State = s
 
-	mustWrite(vm.path("state"), s.String())
+	saveFile(vm.path("state"), s.String())
 }
 
 // setErrorf logs the error, updates the vm state, and records the error in the

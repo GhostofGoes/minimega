@@ -305,14 +305,38 @@ func hasWildcard(v map[string]bool) bool {
 	return v[Wildcard]
 }
 
-// mustWrite writes data to the provided file. If there is an error, calls
-// log.Fatal to kill minimega.
-func mustWrite(fpath, data string) {
+// saveFile writes data to the provided file. If there is an error, it logs the
+// error, and a file that exists stays as it was.
+func saveFile(fpath, data string) {
 	log.Debug("writing to %v", fpath)
 
-	if err := os.WriteFile(fpath, []byte(data), 0664); err != nil {
-		log.Fatal("write %v failed: %v", fpath, err)
+	if err := replaceFile(fpath, data); err != nil {
+		log.Error("write %v failed: %v", fpath, err)
 	}
+}
+
+// replaceFile writes data to a new file in the same folder and renames it to
+// fpath. The new file gets the mode of the old one.
+func replaceFile(fpath, data string) error {
+	// see wget for the reason to not use os.CreateTemp
+	tmp := filepath.Join(filepath.Dir(fpath), fmt.Sprintf(".%v-%x", filepath.Base(fpath), rand.Uint64()))
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0664)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp) // no-op after a successful rename
+
+	if fi, err2 := os.Stat(fpath); err2 == nil {
+		err = f.Chmod(fi.Mode().Perm())
+	}
+	if err == nil {
+		_, err = f.WriteString(data)
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+
+	return os.Rename(tmp, fpath)
 }
 
 // marshal returns the JSON-marshaled version of `v`. If we are unable to
@@ -364,7 +388,7 @@ func lookupVLAN(namespace, alias string) (int, error) {
 
 	if created {
 		// update file so that we have a copy of the vlans if minimega crashes
-		mustWrite(filepath.Join(*f_base, "vlans"), vlanInfo())
+		saveFile(filepath.Join(*f_base, "vlans"), vlanInfo())
 
 		broadcastVLANAlias(namespace, alias, vlan)
 	}
