@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/internal/bridge"
@@ -69,6 +70,41 @@ func noBridges(t *testing.T) {
 
 func newTestCaptures() *captures {
 	return &captures{m: map[int]capture{}, counter: NewCounter()}
+}
+
+// Bug: the commands of a namespace used its list of captures with no lock.
+func TestCaptureConcurrentCommands(t *testing.T) {
+	noBridges(t)
+
+	c := newTestCaptures()
+	t.Cleanup(c.counter.Stop)
+
+	const n = 200
+	deleted := 0
+
+	var wg sync.WaitGroup
+	for _, fn := range []func(id int){
+		func(int) { c.addCapture(&pcapBridgeCapture{pcapCapture: pcapCapture{Bridge: "br"}}) },
+		func(int) { c.Rows() },
+		func(id int) {
+			if c.StopID(id) == nil {
+				deleted++
+			}
+		},
+	} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for id := range n {
+				fn(id)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got, want := len(c.Rows()), n-deleted; got != want {
+		t.Errorf("%d captures after %d deletes of %d, want %d", got, deleted, n, want)
+	}
 }
 
 func TestCaptureStopErrors(t *testing.T) {
