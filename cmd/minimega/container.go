@@ -887,7 +887,7 @@ func (vm *ContainerVM) launch() error {
 		return vm.setErrorf("cgroups are not initialized, cannot continue: %v", err)
 	}
 
-	mustWrite(vm.path("name"), vm.Name)
+	saveFile(vm.path("name"), vm.Name)
 
 	// the child process will communicate with a fake console using pipes
 	// to mimic stdio, and a fourth pipe for logging before the child execs

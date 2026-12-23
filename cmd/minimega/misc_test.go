@@ -11,10 +11,13 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
 	"github.com/sandia-minimega/minimega/v2/pkg/minicli"
+	log "github.com/sandia-minimega/minimega/v2/pkg/minilog"
 )
 
 func TestHasCommand(t *testing.T) {
@@ -167,4 +170,107 @@ func TestWgetHonorsUmask(t *testing.T) {
 	if got := fi.Mode().Perm(); got != 0640 {
 		t.Errorf("mode = %v, want 0640", got)
 	}
+}
+
+// saveFileErrors calls saveFile and returns the errors that it logs.
+func saveFileErrors(t *testing.T, path, data string) string {
+	t.Helper()
+
+	var logs syncBuffer
+	log.AddLogger("save-file-test", &logs, log.ERROR, false)
+	defer log.DelLogger("save-file-test")
+
+	saveFile(path, data)
+
+	return logs.String()
+}
+
+// checkOnlyFile fails when dir has another entry than the file name with the
+// text want, such as a temporary file.
+func checkOnlyFile(t *testing.T, dir, name, want string) {
+	t.Helper()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != name {
+		t.Errorf("entries = %v, want only %v", entries, name)
+	}
+
+	if b, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(b) != want {
+		t.Errorf("%v has %d bytes, error %v; want %q", name, len(b), err, want)
+	}
+}
+
+func TestSaveFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state")
+
+	for _, text := range []string{"longer", "new"} {
+		if got := saveFileErrors(t, path, text); got != "" {
+			t.Errorf("log = %q, want nothing", got)
+		}
+		checkOnlyFile(t, dir, "state", text)
+
+		// the next write must keep this mode
+		if err := os.Chmod(path, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if fi, err := os.Stat(path); err != nil {
+		t.Error(err)
+	} else if fi.Mode() != 0o600 {
+		t.Errorf("mode = %v, want the mode of the old file", fi.Mode())
+	}
+
+	// VMs and commands write the same file at the same time
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			saveFile(path, "same")
+		}()
+	}
+	wg.Wait()
+	checkOnlyFile(t, dir, "state", "same")
+}
+
+// TestSaveFileFails checks that a write that fails does not end minimega, which
+// ends all of its VMs too.
+func TestSaveFileFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gone", "state")
+	if got := saveFileErrors(t, path, "new"); !strings.Contains(got, "write "+path+" failed: ") {
+		t.Errorf("log = %q, want the failed write of %v", got, path)
+	}
+
+	// VMs write their state when they stop
+	vm := &BaseVM{State: VM_RUNNING, instancePath: filepath.Dir(path)}
+	vm.setState(VM_QUIT)
+	if vm.State != VM_QUIT {
+		t.Errorf("state = %v, want %v", vm.State, VM_QUIT)
+	}
+}
+
+// TestSaveFileFullDisk fills a real file system; it needs root to mount.
+func TestSaveFileFullDisk(t *testing.T) {
+	const size = 1 << 20
+
+	dir := t.TempDir()
+	if err := syscall.Mount("tmpfs", dir, "tmpfs", 0, "size="+strconv.Itoa(size)); err != nil {
+		t.Skipf("mount tmpfs: %v", err)
+	}
+	t.Cleanup(func() { syscall.Unmount(dir, 0) })
+
+	path := filepath.Join(dir, "state")
+	if err := os.WriteFile(path, []byte("old"), 0o664); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := saveFileErrors(t, path, strings.Repeat("x", 2*size)); !strings.Contains(got, "no space left on device") {
+		t.Errorf("log = %q, want a full disk", got)
+	}
+	checkOnlyFile(t, dir, "state", "old")
 }
