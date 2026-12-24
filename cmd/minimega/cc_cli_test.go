@@ -547,6 +547,79 @@ func TestCCRTunnelList(t *testing.T) {
 	}
 }
 
+// newCCTunnelTest returns a namespace with a connected client that serves
+// tunnels, linux-vm, and one that does not, windows-vm, and a function that
+// runs a cc command in it.
+func newCCTunnelTest(t *testing.T) func(input string) (*minicli.Response, error) {
+	t.Helper()
+
+	ccServer, err := ron.NewServer(t.TempDir(), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ccServer.UseVMs = false
+	t.Cleanup(func() {
+		waitFor(t, "clients to disconnect", func() bool { return ccServer.Clients() == 0 })
+		ccServer.Destroy()
+	})
+
+	path := filepath.Join(t.TempDir(), "cc")
+	if err := ccServer.ListenUnix(path); err != nil {
+		t.Fatal(err)
+	}
+
+	dialCCClient(t, path, &ron.Client{UUID: "linux-client", OS: "linux"}, true)
+	dialCCClient(t, path, &ron.Client{UUID: "windows-client", OS: "windows"}, false)
+
+	waitFor(t, "windows-client to connect", func() bool { return ccServer.HasClient("windows-client") })
+	waitFor(t, "linux-client tunnel", func() bool {
+		_, err := ccServer.ListForwards("linux-client")
+		return err == nil
+	})
+
+	ns := &Namespace{
+		Name:     "test",
+		ccServer: ccServer,
+		VMs: VMs{m: map[int]VM{
+			1: &KvmVM{BaseVM: &BaseVM{ID: 1, Name: "linux-vm", BaseConfig: BaseConfig{UUID: "linux-client"}}},
+			2: &KvmVM{BaseVM: &BaseVM{ID: 2, Name: "windows-vm", BaseConfig: BaseConfig{UUID: "windows-client"}}},
+		}},
+	}
+
+	return func(input string) (*minicli.Response, error) {
+		c, err := minicli.Compile(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		resp := &minicli.Response{}
+		return resp, cliCC(ns, c, resp)
+	}
+}
+
+// Bug: "cc tunnel list all" failed when one client had not opened its tunnel.
+func TestCCTunnelListClientWithoutTunnel(t *testing.T) {
+	run := newCCTunnelTest(t)
+
+	port := strconv.Itoa(freeTCPPort(t))
+	if _, err := run("cc tunnel linux-vm " + port + " localhost 80"); err != nil {
+		t.Fatal(err)
+	}
+
+	want := [][]string{{"linux-vm", "1", port, "localhost", "80"}}
+	waitFor(t, "cc tunnel list all to show the tunnel", func() bool {
+		resp, err := run("cc tunnel list all")
+		if err != nil {
+			t.Fatalf("cc tunnel list all: %v", err)
+		}
+		return reflect.DeepEqual(resp.Tabular, want)
+	})
+
+	if _, err := run("cc tunnel list windows-vm"); err == nil || err.Error() != "tunnel has not been initialized for windows-client" {
+		t.Errorf("cc tunnel list windows-vm = %v, want an error for windows-client", err)
+	}
+}
+
 // dialCCClient connects to the cc server at path as client. When tunnel is
 // true, it also serves minitunnel traffic the same way miniccc does. Close the
 // returned connection to disconnect the client.
