@@ -480,7 +480,8 @@ cc rtunnel 4444 myserver 80
 ```
 
 `cc rtunnel list` shows the reverse tunnels that are open on each client, or
-only on the VM that you name.
+only on the VM that you name. A client can have at most 512 connections through
+its reverse tunnels at the same time.
 
 ## Plumbing
 
