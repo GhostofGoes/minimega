@@ -106,9 +106,10 @@ getting and setting the active namespace and creating a new namespace. The
 exported `*Namespace` functions acquire this lock automatically. We do not use
 this lock to synchronize access to the underlying Namespace structs. Some
 state of a Namespace that handlers share has a lock of its own:
-`Namespace.configLock`, and the locks inside `Namespace.ccFilters` and
-`Namespace.ccPrefix`, which hold the `cc` filters and the `cc` prefix of the
-namespace and are taken after every other lock.
+`Namespace.configLock`, and the locks inside `Namespace.ccFilters`,
+`Namespace.ccPrefix`, and `Namespace.captures`, which hold the `cc` filters, the
+`cc` prefix, and the list of the captures of the namespace and are taken after
+every other lock. Do not stop a capture while you hold the lock of the list.
 
 <a id="TOC_1.2.7."></a>
 
