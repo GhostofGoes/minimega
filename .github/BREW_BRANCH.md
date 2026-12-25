@@ -41,6 +41,11 @@ with `git cherry-pick -x`.
    `ghcr.io/<owner of the fork>/minimega` with the tag `brew` and with the short
    commit ID as a tag.
 
+   No other workflow runs on a push to this branch. To test the image with real
+   VMs before you use it, start the workflow [live.yml](workflows/live.yml) on
+   this branch with **Run workflow** in the **Actions** tab of the fork, and
+   give it the new image.
+
 4. Move the pins to the new commit. The rebase takes the old commit off the
    branch, so do not leave a pin behind:
 
