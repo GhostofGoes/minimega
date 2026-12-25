@@ -118,3 +118,23 @@ func TestForwardsWithStalledRemote(t *testing.T) {
 		t.Fatal("the list or the close of the forwards waits for the remote end")
 	}
 }
+
+// Bug: a forward was not in the list yet when Forward returned.
+func TestForwardIsListedAtOnce(t *testing.T) {
+	g, h := pipe(t)
+	goListenAndServe(g)
+
+	tun, err := Dial(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for want := 1; want <= 20; want++ {
+		if err := tun.Forward(freePort(t), "127.0.0.1", 1); err != nil {
+			t.Fatal(err)
+		}
+		if got := len(tun.ListForwards()); got != want {
+			t.Fatalf("%d forwards in the list after %d calls of Forward", got, want)
+		}
+	}
+}
