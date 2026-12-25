@@ -36,8 +36,9 @@ var errReversePending = errors.New("a reverse request is already pending")
 var reverseTimeout = 30 * time.Second
 
 // Forward creates a tunnel from host->guest, based on UUID, source, host, and
-// destination port. This is similar to the ssh -L command.
-func (s *Server) Forward(uuid string, source int, host string, dest int) error {
+// destination port. This is similar to the ssh -L command. The source port is
+// open only on the listen address, or on every interface when listen is empty.
+func (s *Server) Forward(uuid, listen string, source int, host string, dest int) error {
 	s.clientLock.Lock()
 	defer s.clientLock.Unlock()
 
@@ -50,7 +51,7 @@ func (s *Server) Forward(uuid string, source int, host string, dest int) error {
 		return fmt.Errorf("tunnel has not been initialized for %v", uuid)
 	}
 
-	return c.tunnel.Forward(source, host, dest)
+	return c.tunnel.ForwardOn(listen, source, host, dest)
 }
 
 func (s *Server) ListForwards(uuid string) (map[int]string, error) {

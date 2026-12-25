@@ -189,6 +189,14 @@ to a remote port. The local port will be created on the minimega cluster host
 that the tunneling VM is running on. The remote port can be on the same VM or on
 a different VM the tunneling VM has network access to.
 
+The local port is open on every interface of the host, so anyone who can reach
+the host can use the tunnel. To open it on one address only, put the address
+before the port. For example, only programs on the host can use this tunnel:
+
+	cc tunnel foo 127.0.0.1:4444 localhost 80
+
+"cc tunnel list" shows the port without the address.
+
 "cc rtunnel" creates reverse tunnels. Each connected client that matches the
 current filter listens on the source port and tunnels TCP connections back to
 the minimega cluster host that the client is connected to. That host then
@@ -626,9 +634,9 @@ func cliCCTunnel(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 		return nil
 	}
 
-	src, err := strconv.Atoi(c.StringArgs["src"])
+	listen, src, err := parseTunnelSrc(c.StringArgs["src"])
 	if err != nil {
-		return fmt.Errorf("non-integer src: %v : %v", c.StringArgs["src"], err)
+		return err
 	}
 
 	dst, err := strconv.Atoi(c.StringArgs["dst"])
@@ -648,7 +656,27 @@ func cliCCTunnel(ns *Namespace, c *minicli.Command, resp *minicli.Response) erro
 
 	uuid := vm.GetUUID()
 
-	return ns.ccServer.Forward(uuid, src, host, dst)
+	return ns.ccServer.Forward(uuid, listen, src, host, dst)
+}
+
+// parseTunnelSrc splits the source of a tunnel, a port or address:port, into
+// the address to listen on and the port. The address is empty when s has none.
+func parseTunnelSrc(s string) (string, int, error) {
+	listen, port := "", s
+
+	if strings.Contains(s, ":") {
+		var err error
+		if listen, port, err = net.SplitHostPort(s); err != nil {
+			return "", 0, fmt.Errorf("invalid src: %w", err)
+		}
+	}
+
+	src, err := strconv.Atoi(port)
+	if err != nil {
+		return "", 0, fmt.Errorf("non-integer src: %v : %v", s, err)
+	}
+
+	return listen, src, nil
 }
 
 // ccTunnelVMs returns the sorted names of the VMs that v selects and maps each

@@ -529,6 +529,13 @@ has no network.
     The port listens on every address of that host with no authentication, so
     anyone who reaches it reaches the destination.
 
+To open the port on one address only, put the address before the port. For
+example, only programs on the host can use this tunnel:
+
+```minimega
+cc tunnel foo 127.0.0.1:4444 localhost 80
+```
+
 ```minimega title="tunnels.mm"
 --8<-- "articles/cc/tunnels.mm"
 ```
