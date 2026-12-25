@@ -5,6 +5,7 @@
 package minitunnel_test
 
 import (
+	"encoding/gob"
 	"fmt"
 	"net"
 	"sync"
@@ -62,4 +63,58 @@ func TestCloseForwardConcurrent(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+// Bug: a remote end that took no data, such as a paused VM, blocked the list
+// and the close of the forwards.
+func TestForwardsWithStalledRemote(t *testing.T) {
+	g, h := pipe(t)
+
+	// the remote end answers the handshake and then reads nothing
+	go func() {
+		var m wireMessage
+		if err := gob.NewDecoder(g).Decode(&m); err != nil {
+			return
+		}
+		gob.NewEncoder(g).Encode(&wireMessage{Type: HANDSHAKE, Ack: true})
+	}()
+
+	tun, err := Dial(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	src := freePort(t)
+	if err := tun.Forward(src, "127.0.0.1", 1); err != nil {
+		t.Fatal(err)
+	}
+	for len(tun.ListForwards()) < 1 {
+		time.Sleep(time.Millisecond)
+	}
+
+	// the request for this connection waits for the remote end
+	c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	time.Sleep(100 * time.Millisecond)
+
+	done := make(chan error, 1)
+	go func() {
+		if n := len(tun.ListForwards()); n != 1 {
+			done <- fmt.Errorf("%d forwards, want 1", n)
+			return
+		}
+		done <- tun.CloseForward(1)
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the list or the close of the forwards waits for the remote end")
+	}
 }

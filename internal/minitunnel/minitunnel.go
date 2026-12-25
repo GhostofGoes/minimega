@@ -38,9 +38,13 @@ type Tunnel struct {
 	quit  chan bool // tell the message pump to quit
 	chans chans
 
-	remotes  atomic.Int64 // connections that the peer asked for
-	lastFID  atomic.Int64 // last forward ID, IDs start at 1
-	forwards map[int]*forward
+	remotes atomic.Int64 // connections that the peer asked for
+	lastFID atomic.Int64 // last forward ID, IDs start at 1
+
+	// forwardLock guards forwards. It is not sendLock, which a send holds until
+	// the remote end takes the data.
+	forwardLock sync.Mutex
+	forwards    map[int]*forward
 
 	// dialed is true for the end that called Dial. Only that end can ask for
 	// tunnels, so it does not open tunnels that the remote end asks for.
@@ -223,17 +227,17 @@ func (t *Tunnel) Reverse(source int, host string, dest int) (err error) {
 func (t *Tunnel) forward(ln net.Listener, source int, host string, dest int) {
 	f := t.newForward(ln, source, host, dest)
 
-	t.sendLock.Lock()
+	t.forwardLock.Lock()
 	t.forwards[f.fid] = f
-	t.sendLock.Unlock()
+	t.forwardLock.Unlock()
 
 	go func() {
 		<-t.quit
 		f.close()
 
-		t.sendLock.Lock()
+		t.forwardLock.Lock()
 		delete(t.forwards, f.fid)
-		t.sendLock.Unlock()
+		t.forwardLock.Unlock()
 	}()
 
 	for {
