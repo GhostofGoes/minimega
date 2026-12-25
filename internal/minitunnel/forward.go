@@ -64,8 +64,8 @@ func (t *Tunnel) newForward(l net.Listener, src int, host string, dst int) *forw
 func (t *Tunnel) ListForwards() map[int]string {
 	list := make(map[int]string)
 
-	t.sendLock.Lock()
-	defer t.sendLock.Unlock()
+	t.forwardLock.Lock()
+	defer t.forwardLock.Unlock()
 
 	for i, f := range t.forwards {
 		list[i] = f.String()
@@ -75,10 +75,10 @@ func (t *Tunnel) ListForwards() map[int]string {
 }
 
 func (t *Tunnel) CloseForward(id int) error {
-	t.sendLock.Lock()
+	t.forwardLock.Lock()
 	f, ok := t.forwards[id]
 	delete(t.forwards, id)
-	t.sendLock.Unlock()
+	t.forwardLock.Unlock()
 
 	if !ok {
 		return fmt.Errorf("forwarder with ID %d not found", id)
