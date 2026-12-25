@@ -612,6 +612,14 @@ When creating a forward tunnel the UUID of the client **must** be specified. The
 destination host can be `localhost` or any other host reachable from the
 client.
 
+The listening port is open on every interface of the minimega host. To open it
+on one address only, put the address before the port. For example, only
+programs on the host can use this tunnel:
+
+```minimega
+cc tunnel foo 127.0.0.1:4444 localhost 80
+```
+
 Similarly, a reverse tunnel, a listening port on the client tunneled to a host
 and port reachable from the minimega host, can be created by using
 `cc rtunnel`. Reverse tunnels do not require a UUID to be specified, and

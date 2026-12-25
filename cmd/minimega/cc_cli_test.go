@@ -620,6 +620,82 @@ func TestCCTunnelListClientWithoutTunnel(t *testing.T) {
 	}
 }
 
+func TestParseTunnelSrc(t *testing.T) {
+	tests := []struct {
+		src    string
+		listen string
+		port   int
+		err    string
+	}{
+		{src: "4444", port: 4444},
+		{src: ":4444", port: 4444},
+		{src: "127.0.0.1:4444", listen: "127.0.0.1", port: 4444},
+		{src: "[::1]:4444", listen: "::1", port: 4444},
+		{src: "localhost:4444", listen: "localhost", port: 4444},
+		{src: "http", err: "non-integer src: http"},
+		{src: "127.0.0.1:http", err: "non-integer src: 127.0.0.1:http"},
+		{src: "127.0.0.1", err: "non-integer src: 127.0.0.1"},
+		{src: "::1:4444", err: "invalid src"},
+	}
+
+	for _, tt := range tests {
+		listen, port, err := parseTunnelSrc(tt.src)
+		if tt.err != "" {
+			if err == nil || !strings.HasPrefix(err.Error(), tt.err) {
+				t.Errorf("parseTunnelSrc(%q) error = %v, want %q", tt.src, err, tt.err)
+			}
+			continue
+		}
+		if err != nil || listen != tt.listen || port != tt.port {
+			t.Errorf("parseTunnelSrc(%q) = %q, %v, %v, want %q, %v", tt.src, listen, port, err, tt.listen, tt.port)
+		}
+	}
+}
+
+// A tunnel with an address before its source port is open on that address
+// only, and "cc tunnel list" shows its plain port.
+func TestCCTunnelListenAddress(t *testing.T) {
+	run := newCCTunnelTest(t)
+
+	open := func(addr, port string) bool {
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(addr, port), 5*time.Second)
+		if err != nil {
+			return false
+		}
+		conn.Close()
+		return true
+	}
+
+	for i, tt := range []struct {
+		listen string
+		others bool // the port is open on the other loopback addresses
+	}{
+		{"", true},
+		{"127.0.0.1:", false},
+	} {
+		port := strconv.Itoa(freeTCPPort(t))
+		if _, err := run("cc tunnel linux-vm " + tt.listen + port + " localhost 80"); err != nil {
+			t.Fatal(err)
+		}
+
+		if !open("127.0.0.1", port) {
+			t.Errorf("src %v%v: the port is not open on 127.0.0.1", tt.listen, port)
+		}
+		if got := open("127.0.0.2", port); got != tt.others {
+			t.Errorf("src %v%v: the port is open on 127.0.0.2: %v, want %v", tt.listen, port, got, tt.others)
+		}
+
+		want := []string{"linux-vm", strconv.Itoa(i + 1), port, "localhost", "80"}
+		waitFor(t, "cc tunnel list to show the tunnel", func() bool {
+			resp, err := run("cc tunnel list linux-vm")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return len(resp.Tabular) == i+1 && reflect.DeepEqual(resp.Tabular[i], want)
+		})
+	}
+}
+
 // dialCCClient connects to the cc server at path as client. When tunnel is
 // true, it also serves minitunnel traffic the same way miniccc does. Close the
 // returned connection to disconnect the client.

@@ -11,6 +11,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -152,13 +153,22 @@ func Dial(transport io.ReadWriteCloser) (*Tunnel, error) {
 	return t, nil
 }
 
-// Forward a local port to a remote host and destination port
+// Forward a local port to a remote host and destination port. The port is open
+// on every interface.
 func (t *Tunnel) Forward(source int, host string, dest int) error {
-	log.Info("forward %v -> %v:%v", source, host, dest)
+	return t.ForwardOn("", source, host, dest)
+}
+
+// ForwardOn is Forward with a port that is open only on the listen address, or
+// on every interface when listen is empty.
+func (t *Tunnel) ForwardOn(listen string, source int, host string, dest int) error {
+	addr := net.JoinHostPort(listen, strconv.Itoa(source))
+
+	log.Info("forward %v -> %v:%v", addr, host, dest)
 
 	// start a goroutine that listens on the source port, and on every
 	// accept, opens a new tunnel over the transport.
-	ln, err := net.Listen("tcp", fmt.Sprintf(":%v", source))
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
