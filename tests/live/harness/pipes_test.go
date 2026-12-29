@@ -54,6 +54,9 @@ func fakeMinimega(t *testing.T, handler func(conn net.Conn, enc *json.Encoder, d
 	mmBase = base
 
 	t.Cleanup(func() {
+		if client != oldClient {
+			client.conn.Close()
+		}
 		mmBase, client = oldBase, oldClient
 		l.Close()
 		os.RemoveAll(base)
